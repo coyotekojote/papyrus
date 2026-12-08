@@ -13,7 +13,7 @@ crate-type = ["staticlib", "cdylib", "rlib"]
 tauri-build = { version = "2", features = [] }
 
 [dependencies]
-base64 = "0.23"
+base64 = "0.23.1"
 # Platform-native credential stores only: no extra daemon, no bundled crypto.
 keyring = { version = "3", features = [
   "apple-native",
@@ -36,8 +36,8 @@ reqwest = { version = "0.13", default-features = false, features = [
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tauri = { version = "2", features = [] }
-tauri-plugin-dialog = "2.7.2"
-tauri-plugin-fs = "2.5.1"
+tauri-plugin-dialog = "2.9"
+tauri-plugin-fs = "2.8"
 tempfile = "3"
 
 # Already in the tree via keyring. Used only to ask whether a key exists
