@@ -8,6 +8,7 @@ import {
   type Annotations,
   type Highlight,
 } from "../files/sidecar";
+import { makeClip } from "./clips";
 import { useAnnotations } from "./use-annotations";
 
 vi.mock("../files/sidecar", async (importActual) => {
@@ -414,5 +415,187 @@ describe("useAnnotations", () => {
       "disk",
     ]);
     expect(saveAnnotations).not.toHaveBeenCalled();
+  });
+
+  describe("closing the document while a save is in flight (#117)", () => {
+    const OTHER = "/papers/other.pdf";
+
+    /** Holds every save until the test settles it, oldest first. */
+    function holdSaves() {
+      const saves: {
+        resolve: (modifiedAtMs: number) => void;
+        reject: (cause: unknown) => void;
+      }[] = [];
+      vi.mocked(saveAnnotations).mockImplementation(
+        () =>
+          new Promise<number>((resolve, reject) =>
+            saves.push({ resolve, reject }),
+          ),
+      );
+      return saves;
+    }
+
+    /** Each write so far: the file, its highlight ids, and its base mtime. */
+    function writes() {
+      return vi
+        .mocked(saveAnnotations)
+        .mock.calls.map(([path, annotations, base]) => ({
+          path,
+          highlights: annotations.highlights.map((h) => h.id),
+          base,
+        }));
+    }
+
+    async function openDocument() {
+      vi.mocked(loadAnnotations).mockResolvedValue({
+        annotations: emptyAnnotations(),
+        modifiedAtMs: 111,
+      });
+      const hook = renderHook(
+        ({ path }: { path: string }) => useAnnotations(path),
+        { initialProps: { path: PATH } },
+      );
+      await waitFor(() => expect(hook.result.current.loaded).toBe(true));
+      return hook;
+    }
+
+    it("writes a highlight added just before closing, before its save starts", async () => {
+      const saves = holdSaves();
+      const { result, unmount } = await openDocument();
+
+      act(() => result.current.addHighlight(highlight("a")));
+      unmount();
+
+      await waitFor(() => expect(saves).toHaveLength(1));
+      expect(writes()).toEqual([{ path: PATH, highlights: ["a"], base: 111 }]);
+    });
+
+    it("writes a highlight added just after the previous save started", async () => {
+      const saves = holdSaves();
+      const { result, unmount } = await openDocument();
+
+      act(() => result.current.addHighlight(highlight("a")));
+      await waitFor(() => expect(saves).toHaveLength(1));
+      act(() => result.current.addHighlight(highlight("b")));
+      unmount();
+      await act(async () => saves[0].resolve(222));
+
+      await waitFor(() => expect(saves).toHaveLength(2));
+      expect(writes()).toEqual([
+        { path: PATH, highlights: ["a"], base: 111 },
+        { path: PATH, highlights: ["a", "b"], base: 222 },
+      ]);
+    });
+
+    it("writes every highlight and clip added in a row during the save", async () => {
+      const saves = holdSaves();
+      const { result, unmount } = await openDocument();
+      const figure = makeClip({
+        id: "figure",
+        page: 3,
+        rect: { x: 0.1, y: 0.1, w: 0.5, h: 0.4 },
+        file: "clips/clip-0001.png",
+        createdAt: new Date("2026-08-01T00:00:00.000Z"),
+      });
+
+      act(() => result.current.addHighlight(highlight("a")));
+      await waitFor(() => expect(saves).toHaveLength(1));
+      act(() => {
+        result.current.addHighlight(highlight("b"));
+        result.current.addHighlight(highlight("c"));
+        result.current.addClip(figure);
+      });
+      unmount();
+      await act(async () => saves[0].resolve(222));
+
+      await waitFor(() => expect(saves).toHaveLength(2));
+      const last = vi.mocked(saveAnnotations).mock.calls[1];
+      expect(last[1].highlights.map((h) => h.id)).toEqual(["a", "b", "c"]);
+      expect(last[1].clips).toEqual([figure]);
+      expect(last[2]).toBe(222);
+    });
+
+    it("writes the previous document's pending highlight when the path changes", async () => {
+      const saves = holdSaves();
+      const { result, rerender } = await openDocument();
+
+      act(() => result.current.addHighlight(highlight("a")));
+      await waitFor(() => expect(saves).toHaveLength(1));
+      act(() => result.current.addHighlight(highlight("b")));
+      vi.mocked(loadAnnotations).mockResolvedValue({
+        annotations: withHighlights(highlight("other-doc")),
+        modifiedAtMs: 900,
+      });
+      rerender({ path: OTHER });
+      await waitFor(() => expect(result.current.loaded).toBe(true));
+      await act(async () => saves[0].resolve(222));
+
+      await waitFor(() => expect(saves).toHaveLength(2));
+      expect(writes()).toEqual([
+        { path: PATH, highlights: ["a"], base: 111 },
+        { path: PATH, highlights: ["a", "b"], base: 222 },
+      ]);
+      expect(result.current.annotations.highlights.map((h) => h.id)).toEqual([
+        "other-doc",
+      ]);
+    });
+
+    it("still writes everything when the in-flight save fails after closing", async () => {
+      const saves = holdSaves();
+      const { result, unmount } = await openDocument();
+
+      act(() => result.current.addHighlight(highlight("a")));
+      await waitFor(() => expect(saves).toHaveLength(1));
+      act(() => result.current.addHighlight(highlight("b")));
+      unmount();
+      await act(async () => saves[0].reject(new Error("ディスクが満杯")));
+
+      // Nothing reached the disk, so the next write carries both on the
+      // mtime from the load.
+      await waitFor(() => expect(saves).toHaveLength(2));
+      expect(writes()).toEqual([
+        { path: PATH, highlights: ["a"], base: 111 },
+        { path: PATH, highlights: ["a", "b"], base: 111 },
+      ]);
+    });
+
+    it("rebases onto the disk contents when the in-flight save conflicts after closing", async () => {
+      const saves = holdSaves();
+      const { result, unmount } = await openDocument();
+      vi.mocked(loadAnnotations).mockResolvedValueOnce({
+        annotations: withHighlights(highlight("remote")),
+        modifiedAtMs: 500,
+      });
+
+      act(() => result.current.addHighlight(highlight("a")));
+      await waitFor(() => expect(saves).toHaveLength(1));
+      act(() => result.current.addHighlight(highlight("b")));
+      unmount();
+      await act(async () =>
+        saves[0].reject(new SidecarConflictError("annotations.json")),
+      );
+
+      await waitFor(() => expect(saves).toHaveLength(2));
+      expect(writes()[1]).toEqual({
+        path: PATH,
+        highlights: ["remote", "a", "b"],
+        base: 500,
+      });
+    });
+
+    it("does not show a left document's save failure when it is reopened", async () => {
+      const saves = holdSaves();
+      const { result, rerender } = await openDocument();
+
+      act(() => result.current.addHighlight(highlight("a")));
+      await waitFor(() => expect(saves).toHaveLength(1));
+      rerender({ path: OTHER });
+      await waitFor(() => expect(result.current.loaded).toBe(true));
+      rerender({ path: PATH });
+      await waitFor(() => expect(result.current.loaded).toBe(true));
+      await act(async () => saves[0].reject(new Error("ディスクが満杯")));
+
+      expect(result.current.error).toBeNull();
+    });
   });
 });
