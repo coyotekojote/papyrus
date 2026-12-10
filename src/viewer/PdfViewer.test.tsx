@@ -2324,6 +2324,75 @@ describe("PdfViewer", () => {
       );
       expect(doc.renderRegion).not.toHaveBeenCalled();
     });
+
+    it("opens the notes panel when the note cannot take the image", async () => {
+      vi.mocked(loadNotes).mockRejectedValue(new Error("読めません"));
+      const { page } = await startClipping();
+      expect(screen.queryByRole("complementary", { name: "メモ" })).toBeNull();
+
+      await drag(page, { x: 10, y: 14 }, { x: 60, y: 84 });
+
+      expect(
+        await screen.findByRole("complementary", { name: "メモ" }),
+      ).toBeInTheDocument();
+    });
+
+    it("clears a reported failure once the mode is switched off", async () => {
+      vi.mocked(saveClip).mockRejectedValue(
+        new Error("Sidecar io: 書けません"),
+      );
+      const { page, user } = await startClipping();
+      await drag(page, { x: 10, y: 14 }, { x: 60, y: 84 });
+      await screen.findByRole("alert");
+
+      await user.click(screen.getByRole("button", { name: "切り取り" }));
+
+      expect(screen.queryByRole("alert")).toBeNull();
+      expect(screen.queryByRole("status")).toBeNull();
+    });
+
+    it("leaves a second finger to the drag instead of pinch-zooming", async () => {
+      const { user } = renderViewer();
+      await user.click(screen.getByRole("button", { name: "拡大" }));
+      await user.click(screen.getByRole("button", { name: "切り取り" }));
+
+      const track = scroller();
+      fireEvent(track, touch("pointerdown", 1, { x: 100, y: 100 }));
+      fireEvent(track, touch("pointerdown", 2, { x: 200, y: 100 }));
+      fireEvent(window, touch("pointermove", 2, { x: 300, y: 100 }));
+
+      expect(screen.getByRole("button", { name: "110%" })).toBeInTheDocument();
+      fireEvent(window, touch("pointerup", 1, { x: 100, y: 100 }));
+      fireEvent(window, touch("pointerup", 2, { x: 300, y: 100 }));
+    });
+
+    it("abandons a cut still rendering when the document is closed", async () => {
+      const { doc, unmount, user } = renderViewer();
+      let signal: AbortSignal | undefined;
+      let finishRender: (png: Blob) => void = () => {};
+      vi.mocked(doc.renderRegion).mockImplementation(
+        (_page, options) =>
+          new Promise((resolve) => {
+            signal = options.signal;
+            finishRender = resolve;
+          }),
+      );
+      await user.click(screen.getByRole("button", { name: "切り取り" }));
+      const page = document.querySelector<HTMLElement>('.page[data-page="1"]');
+      if (!page) throw new Error("page 1 is not rendered");
+      page.getBoundingClientRect = () =>
+        ({ left: 0, top: 0, width: 100, height: 140 }) as DOMRect;
+      await drag(page, { x: 10, y: 14 }, { x: 60, y: 84 });
+      expect(signal?.aborted).toBe(false);
+
+      unmount();
+
+      expect(signal?.aborted).toBe(true);
+      await act(async () => {
+        finishRender(new Blob([new Uint8Array([1, 2, 3])]));
+      });
+      expect(saveClip).not.toHaveBeenCalled();
+    });
   });
 
   describe("notes panel", () => {
