@@ -112,6 +112,20 @@ function fakePdfDocument(
   return { doc, getPageSizeCalls, release };
 }
 
+/**
+ * Wires up a fake renderer that opens a `pageCount`-page document, with every
+ * page size resolving right away — for tests about what App does with the
+ * opened document, not about the progressive load itself.
+ */
+function mockRenderer(pageCount: number) {
+  const { doc } = fakePdfDocument(pageCount, { delayAfter: pageCount });
+  const renderer: PdfRenderer = {
+    id: "fake",
+    open: vi.fn(async () => doc),
+  };
+  loadDefaultRenderer.mockResolvedValue(renderer);
+}
+
 function seedRecentFiles(files: RecentFile[]) {
   window.localStorage.setItem(RECENT_FILES_STORAGE_KEY, JSON.stringify(files));
 }
@@ -270,21 +284,6 @@ describe("App start screen", () => {
       exists.mockResolvedValue(true);
       readFile.mockResolvedValue(new Uint8Array([1, 2, 3]));
     });
-
-    /**
-     * Wires up a fake renderer that opens a `pageCount`-page document, with
-     * every page size resolving right away — these tests are about what App
-     * does with the opened document, not about the progressive load itself
-     * (already covered above), so nothing here should stay gated.
-     */
-    function mockRenderer(pageCount: number) {
-      const { doc } = fakePdfDocument(pageCount, { delayAfter: pageCount });
-      const renderer: PdfRenderer = {
-        id: "fake",
-        open: vi.fn(async () => doc),
-      };
-      loadDefaultRenderer.mockResolvedValue(renderer);
-    }
 
     it("passes the stored lastPage as the viewer's initialPage", async () => {
       const user = userEvent.setup();
@@ -446,6 +445,24 @@ describe("App start screen", () => {
       ).toBe(9);
     });
 
+    it("reopens a document on the page it was closed on, even when closed mid-debounce", async () => {
+      const user = userEvent.setup();
+      seedRecentFiles([
+        { path: "/Papers/a.pdf", name: "a.pdf", openedAt: 1, lastPage: 3 },
+      ]);
+      mockRenderer(20);
+
+      await renderApp();
+      await user.click(screen.getByRole("button", { name: "a.pdf を開く" }));
+      await screen.findByText("initial-page:3");
+
+      await user.click(screen.getByRole("button", { name: "go to page 9" }));
+      await user.click(screen.getByRole("button", { name: "← ライブラリ" }));
+      await user.click(screen.getByRole("button", { name: "a.pdf を開く" }));
+
+      expect(await screen.findByText("initial-page:9")).toBeInTheDocument();
+    });
+
     it("flushes the pending page immediately when the app itself unmounts, before the debounce fires", async () => {
       const user = userEvent.setup();
       seedRecentFiles([{ path: "/Papers/a.pdf", name: "a.pdf", openedAt: 1 }]);
@@ -509,6 +526,75 @@ describe("App start screen", () => {
           (f) => f.path === "file:///resolved/container/a.pdf",
         ),
       ).toBe(false);
+    });
+  });
+
+  describe("recording opened files in the recent list", () => {
+    beforeEach(() => {
+      window.localStorage.setItem(LIBRARY_VIEW_MODE_STORAGE_KEY, "list");
+      exists.mockResolvedValue(true);
+      readFile.mockResolvedValue(new Uint8Array([1, 2, 3]));
+      mockRenderer(20);
+      invoke.mockImplementation((command: string) => {
+        if (command === "create_bookmark") return Promise.resolve("picked");
+        if (command === "resolve_bookmark") return Promise.resolve(null);
+        if (command === "register_pdf_path") return Promise.resolve(undefined);
+        if (command === "api_key_status") return Promise.resolve([]);
+        return Promise.resolve(defaultSettings());
+      });
+    });
+
+    it("puts a newly picked file at the head of the list, with its bookmark", async () => {
+      const user = userEvent.setup();
+      seedRecentFiles([
+        { path: "/Papers/old.pdf", name: "old.pdf", openedAt: 1 },
+      ]);
+      openDialog.mockResolvedValue("/Papers/new.pdf");
+
+      await renderApp();
+      await user.click(screen.getByRole("button", { name: "PDFを開く" }));
+      await screen.findByRole("region", { name: "PDFページ" });
+
+      const [picked, old] = storedRecentFiles();
+      expect(picked).toEqual({
+        path: "/Papers/new.pdf",
+        name: "new.pdf",
+        openedAt: expect.any(Number),
+        bookmark: "picked",
+      });
+      expect(picked.openedAt).toBeGreaterThan(1);
+      expect(old).toEqual({
+        path: "/Papers/old.pdf",
+        name: "old.pdf",
+        openedAt: 1,
+      });
+    });
+
+    it("keeps the bookmark and last page of an entry reopened from the list", async () => {
+      const user = userEvent.setup();
+      seedRecentFiles([
+        { path: "/Papers/a.pdf", name: "a.pdf", openedAt: 1 },
+        {
+          path: "/Papers/b.pdf",
+          name: "b.pdf",
+          openedAt: 2,
+          bookmark: "b-bookmark",
+          lastPage: 7,
+        },
+      ]);
+
+      await renderApp();
+      await user.click(screen.getByRole("button", { name: "b.pdf を開く" }));
+      await screen.findByRole("region", { name: "PDFページ" });
+
+      const [reopened, other] = storedRecentFiles();
+      expect(reopened).toMatchObject({
+        path: "/Papers/b.pdf",
+        bookmark: "b-bookmark",
+        lastPage: 7,
+      });
+      expect(reopened.openedAt).toBeGreaterThan(2);
+      expect(other.path).toBe("/Papers/a.pdf");
     });
   });
 
