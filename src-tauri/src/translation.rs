@@ -321,10 +321,14 @@ impl TranslationProvider for Claude {
 
     fn parse_response(&self, body: &str) -> Result<String> {
         let value = parse_json(body)?;
-        // Checked before the content: a refused response is a well-formed 200
-        // whose content is empty, which would otherwise read as a bad reply.
-        if value.get("stop_reason").and_then(Value::as_str) == Some("refusal") {
-            return Err(TranslationError::Refused);
+        // Checked before the content. A refused response is a well-formed 200
+        // whose content is empty, which would otherwise read as a bad reply;
+        // one cut off at `max_tokens` holds the start of a translation, which
+        // would otherwise pass for the whole of it.
+        match value.get("stop_reason").and_then(Value::as_str) {
+            Some("refusal") => return Err(TranslationError::Refused),
+            Some("max_tokens") => return Err(TranslationError::Truncated),
+            _ => {}
         }
         let blocks = value
             .get("content")
@@ -391,8 +395,12 @@ impl TranslationProvider for Openai {
             .ok_or_else(|| TranslationError::MalformedResponse {
                 message: "choices がありません".to_string(),
             })?;
-        if choice.get("finish_reason").and_then(Value::as_str) == Some("content_filter") {
-            return Err(TranslationError::Refused);
+        // "length" can come back with no limit sent: the model's context
+        // window still bounds the reply, reasoning tokens included.
+        match choice.get("finish_reason").and_then(Value::as_str) {
+            Some("content_filter") => return Err(TranslationError::Refused),
+            Some("length") => return Err(TranslationError::Truncated),
+            _ => {}
         }
         let text = choice
             .get("message")
