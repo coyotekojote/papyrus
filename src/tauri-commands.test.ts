@@ -45,7 +45,7 @@ describe("Tauri commands are wired up end to end", () => {
         .split(",")
         .map((entry) => entry.trim())
         .filter((entry) => entry.length > 0)
-        // `sidecar::load_notes` and a bare `greet` both name one command.
+        // `sidecar::load_notes` and a bare `load_notes` both name one command.
         .map((entry) => entry.split("::").pop() as string)
     );
   }
