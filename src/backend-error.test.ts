@@ -65,6 +65,12 @@ describe("backend errors", () => {
     );
   });
 
+  it("says a cut-off translation was withheld and how to get a whole one", () => {
+    expect(describeError({ kind: "truncated" })).toBe(
+      "翻訳が出力の上限に達して途中で切れました。選択範囲を狭めて再試行してください",
+    );
+  });
+
   it("keeps the provider's own wording for a rejected request", () => {
     expect(describeError({ kind: "badRequest", message: "model: nope" })).toBe(
       "翻訳を実行できませんでした: model: nope",
