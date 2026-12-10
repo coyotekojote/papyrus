@@ -8,7 +8,6 @@
     "dialog:allow-open",
     "fs:allow-read-file",
     "fs:allow-exists",
-    "allow-greet",
     "allow-create-bookmark",
     "allow-resolve-bookmark",
     "allow-register-pdf-path",

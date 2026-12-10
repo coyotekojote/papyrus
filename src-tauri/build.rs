@@ -1,5 +1,4 @@
 const COMMANDS: &[&str] = &[
-    "greet",
     "create_bookmark",
     "resolve_bookmark",
     "register_pdf_path",
