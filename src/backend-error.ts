@@ -90,6 +90,11 @@ const MESSAGES = new Map<string, Describe>([
   ],
   ["refused", () => "このテキストの翻訳は拒否されました"],
   [
+    "truncated",
+    () =>
+      "翻訳が出力の上限に達して途中で切れました。選択範囲を狭めて再試行してください",
+  ],
+  [
     "network",
     (error) =>
       `翻訳サービスに接続できませんでした: ${error.message ?? ""}`.trim(),

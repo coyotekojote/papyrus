@@ -72,6 +72,9 @@ pub enum TranslationError {
     },
     /// The provider declined to translate this text.
     Refused,
+    /// The reply ran into the output limit, so the translation in it stops
+    /// partway — or never started, when thinking used up the limit.
+    Truncated,
     Network {
         message: String,
     },
@@ -318,10 +321,14 @@ impl TranslationProvider for Claude {
 
     fn parse_response(&self, body: &str) -> Result<String> {
         let value = parse_json(body)?;
-        // Checked before the content: a refused response is a well-formed 200
-        // whose content is empty, which would otherwise read as a bad reply.
-        if value.get("stop_reason").and_then(Value::as_str) == Some("refusal") {
-            return Err(TranslationError::Refused);
+        // Checked before the content. A refused response is a well-formed 200
+        // whose content is empty, which would otherwise read as a bad reply;
+        // one cut off at `max_tokens` holds the start of a translation, which
+        // would otherwise pass for the whole of it.
+        match value.get("stop_reason").and_then(Value::as_str) {
+            Some("refusal") => return Err(TranslationError::Refused),
+            Some("max_tokens") => return Err(TranslationError::Truncated),
+            _ => {}
         }
         let blocks = value
             .get("content")
@@ -388,8 +395,12 @@ impl TranslationProvider for Openai {
             .ok_or_else(|| TranslationError::MalformedResponse {
                 message: "choices がありません".to_string(),
             })?;
-        if choice.get("finish_reason").and_then(Value::as_str) == Some("content_filter") {
-            return Err(TranslationError::Refused);
+        // "length" can come back with no limit sent: the model's context
+        // window still bounds the reply, reasoning tokens included.
+        match choice.get("finish_reason").and_then(Value::as_str) {
+            Some("content_filter") => return Err(TranslationError::Refused),
+            Some("length") => return Err(TranslationError::Truncated),
+            _ => {}
         }
         let text = choice
             .get("message")
@@ -835,6 +846,47 @@ mod tests {
     }
 
     #[test]
+    fn claude_reports_a_reply_cut_off_at_max_tokens_rather_than_showing_it() {
+        for body in [
+            // Partway through: shown, this would pass for the whole translation.
+            r#"{
+                "stop_reason": "max_tokens",
+                "content": [{ "type": "text", "text": "必要なのは" }],
+                "usage": { "output_tokens": 8192 }
+            }"#,
+            // A model that cannot stop thinking spent the limit before writing.
+            r#"{
+                "stop_reason": "max_tokens",
+                "content": [{ "type": "thinking", "thinking": "The reader wants" }]
+            }"#,
+            r#"{ "stop_reason": "max_tokens", "content": [] }"#,
+        ] {
+            assert_eq!(
+                Claude.parse_response(body),
+                Err(TranslationError::Truncated),
+                "body: {body}",
+            );
+        }
+    }
+
+    #[test]
+    fn claude_takes_a_reply_that_finished_on_the_last_token_allowed() {
+        // The stop reason decides, not the count: a reply can end exactly at
+        // the limit and still be whole.
+        let body = format!(
+            r#"{{
+                "stop_reason": "end_turn",
+                "content": [{{ "type": "text", "text": "必要なのは注意だけ。" }}],
+                "usage": {{ "output_tokens": {MAX_OUTPUT_TOKENS} }}
+            }}"#
+        );
+        assert_eq!(
+            Claude.parse_response(&body).unwrap(),
+            "必要なのは注意だけ。"
+        );
+    }
+
+    #[test]
     fn claude_reports_a_body_with_no_translation_in_it() {
         for body in [
             r#"{ "content": [] }"#,
@@ -904,6 +956,22 @@ mod tests {
     fn openai_reports_a_filtered_completion_as_a_refusal() {
         let body = r#"{ "choices": [{ "finish_reason": "content_filter", "message": { "content": "" } }] }"#;
         assert_eq!(Openai.parse_response(body), Err(TranslationError::Refused));
+    }
+
+    #[test]
+    fn openai_reports_a_completion_cut_off_at_the_token_limit() {
+        // Partway through the translation, or — on a reasoning model that
+        // spent the limit thinking — before any of it.
+        for content in [r#""必要なのは""#, r#""""#, "null"] {
+            let body = format!(
+                r#"{{ "choices": [{{ "finish_reason": "length", "message": {{ "content": {content} }} }}] }}"#
+            );
+            assert_eq!(
+                Openai.parse_response(&body),
+                Err(TranslationError::Truncated),
+                "content: {content}",
+            );
+        }
     }
 
     #[test]
@@ -1088,6 +1156,9 @@ mod tests {
 
         let json = serde_json::to_value(TranslationError::MissingKey).unwrap();
         assert_eq!(json["kind"], "missingKey");
+
+        let json = serde_json::to_value(TranslationError::Truncated).unwrap();
+        assert_eq!(json["kind"], "truncated");
 
         let json = serde_json::to_value(TranslationError::TextTooLong { limit: 4000 }).unwrap();
         assert_eq!(json["kind"], "textTooLong");
