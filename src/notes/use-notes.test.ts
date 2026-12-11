@@ -1,16 +1,24 @@
 import { act, renderHook } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
+  EXTERNAL_CHANGE_POLL_MS,
   SidecarConflictError,
   loadNotes,
   saveNotes,
+  sidecarStatus,
   type Highlight,
+  type LoadedNotes,
 } from "../files/sidecar";
 import { SAVE_DEBOUNCE_MS, useNotes } from "./use-notes";
 
 vi.mock("../files/sidecar", async (importActual) => {
   const actual = await importActual<typeof import("../files/sidecar")>();
-  return { ...actual, loadNotes: vi.fn(), saveNotes: vi.fn() };
+  return {
+    ...actual,
+    loadNotes: vi.fn(),
+    saveNotes: vi.fn(),
+    sidecarStatus: vi.fn(),
+  };
 });
 
 const PATH = "/papers/paper.pdf";
@@ -52,10 +60,26 @@ async function runDebouncedSave() {
   await settle();
 }
 
+/** Another writer replaces notes.md; both the status check and a read see it. */
+function diskChangedTo(content: string, modifiedAtMs: number) {
+  vi.mocked(sidecarStatus).mockResolvedValue({
+    notesModifiedAtMs: modifiedAtMs,
+    annotationsModifiedAtMs: null,
+  });
+  vi.mocked(loadNotes).mockResolvedValue({ content, modifiedAtMs });
+}
+
+/** Lets one external-change check come due and run to completion. */
+async function runExternalCheck() {
+  act(() => vi.advanceTimersByTime(EXTERNAL_CHANGE_POLL_MS));
+  await settle();
+}
+
 beforeEach(() => {
   vi.useFakeTimers();
   vi.mocked(loadNotes).mockReset();
   vi.mocked(saveNotes).mockReset();
+  vi.mocked(sidecarStatus).mockReset();
   vi.mocked(loadNotes).mockResolvedValue({ content: "", modifiedAtMs: null });
   vi.mocked(saveNotes).mockResolvedValue(222);
 });
@@ -429,5 +453,187 @@ describe("useNotes", () => {
 
     expect(result.current.content).toBe("二冊目");
     expect(result.current.status).toBe("saved");
+  });
+
+  describe("changes made elsewhere (#119)", () => {
+    it("shows a note another device rewrote while the reader was only reading", async () => {
+      const { result } = await mountLoaded("元の内容", 111);
+      diskChangedTo("別の端末で書かれた内容", 222);
+
+      act(() => vi.advanceTimersByTime(EXTERNAL_CHANGE_POLL_MS - 1));
+      await settle();
+      expect(result.current.content).toBe("元の内容");
+
+      act(() => vi.advanceTimersByTime(1));
+      await settle();
+      expect(result.current.content).toBe("別の端末で書かれた内容");
+      expect(result.current.status).toBe("saved");
+      expect(result.current.conflict).toBeNull();
+      expect(saveNotes).not.toHaveBeenCalled();
+    });
+
+    it("keeps checking, and saves the next edit on top of what it picked up", async () => {
+      const { result } = await mountLoaded("元の内容", 111);
+      diskChangedTo("一回目の変更", 222);
+      await runExternalCheck();
+      diskChangedTo("二回目の変更", 333);
+      await runExternalCheck();
+      expect(result.current.content).toBe("二回目の変更");
+
+      act(() => result.current.setContent("二回目の変更\n追記"));
+      await runDebouncedSave();
+
+      expect(saveNotes).toHaveBeenCalledWith(PATH, "二回目の変更\n追記", 333);
+      expect(result.current.status).toBe("saved");
+    });
+
+    it("leaves the note alone while the file's mtime has not moved", async () => {
+      const { result } = await mountLoaded("元の内容", 111);
+      vi.mocked(sidecarStatus).mockResolvedValue({
+        notesModifiedAtMs: 111,
+        annotationsModifiedAtMs: null,
+      });
+      vi.mocked(loadNotes).mockResolvedValue({
+        content: "読まれないはずの内容",
+        modifiedAtMs: 111,
+      });
+
+      await runExternalCheck();
+
+      expect(result.current.content).toBe("元の内容");
+    });
+
+    it("does not overwrite unsaved typing; the save that follows asks the reader", async () => {
+      const { result } = await mountLoaded("元の内容", 111);
+      const typedAt = EXTERNAL_CHANGE_POLL_MS - SAVE_DEBOUNCE_MS / 2;
+      act(() => vi.advanceTimersByTime(typedAt));
+      act(() => result.current.setContent("こちらの入力"));
+      diskChangedTo("別の端末で書かれた内容", 222);
+      vi.mocked(saveNotes).mockRejectedValue(
+        new SidecarConflictError("notes.md"),
+      );
+
+      // The check comes due while the typing is still waiting to be saved.
+      act(() => vi.advanceTimersByTime(SAVE_DEBOUNCE_MS / 2));
+      await settle();
+      expect(result.current.content).toBe("こちらの入力");
+      expect(result.current.status).toBe("unsaved");
+
+      act(() => vi.advanceTimersByTime(SAVE_DEBOUNCE_MS / 2));
+      await settle();
+      expect(result.current.status).toBe("conflict");
+      expect(result.current.conflict).toBe("別の端末で書かれた内容");
+      expect(result.current.content).toBe("こちらの入力");
+    });
+
+    it("does not overwrite text typed while the changed note was being read", async () => {
+      const { result } = await mountLoaded("元の内容", 111);
+      vi.mocked(sidecarStatus).mockResolvedValue({
+        notesModifiedAtMs: 222,
+        annotationsModifiedAtMs: null,
+      });
+      let finishRead!: (value: LoadedNotes) => void;
+      vi.mocked(loadNotes).mockReturnValueOnce(
+        new Promise((resolve) => {
+          finishRead = resolve;
+        }),
+      );
+
+      await runExternalCheck();
+      act(() => result.current.setContent("読み込み中の入力"));
+      await act(async () =>
+        finishRead({ content: "別の端末で書かれた内容", modifiedAtMs: 222 }),
+      );
+      expect(result.current.content).toBe("読み込み中の入力");
+
+      diskChangedTo("別の端末で書かれた内容", 222);
+      vi.mocked(saveNotes).mockRejectedValue(
+        new SidecarConflictError("notes.md"),
+      );
+      await runDebouncedSave();
+      expect(result.current.status).toBe("conflict");
+      expect(result.current.conflict).toBe("別の端末で書かれた内容");
+      expect(result.current.content).toBe("読み込み中の入力");
+    });
+
+    it("does not touch the editor while the reader is choosing a version", async () => {
+      const { result } = await mountLoaded("元の内容", 111);
+      vi.mocked(saveNotes).mockRejectedValue(
+        new SidecarConflictError("notes.md"),
+      );
+      // The other device happened to write exactly what the reader typed.
+      vi.mocked(loadNotes).mockResolvedValue({
+        content: "同じ内容",
+        modifiedAtMs: 222,
+      });
+      act(() => result.current.setContent("同じ内容"));
+      await runDebouncedSave();
+      expect(result.current.status).toBe("conflict");
+
+      diskChangedTo("さらに別の内容", 333);
+      await runExternalCheck();
+
+      expect(result.current.content).toBe("同じ内容");
+      expect(result.current.status).toBe("conflict");
+      expect(result.current.conflict).toBe("同じ内容");
+    });
+
+    it("shows nothing when a check fails, and the next one still picks the change up", async () => {
+      const { result } = await mountLoaded("元の内容", 111);
+      vi.mocked(sidecarStatus).mockRejectedValueOnce(
+        new Error("確認できません"),
+      );
+      diskChangedTo("別の端末で書かれた内容", 222);
+
+      await runExternalCheck();
+      expect(result.current.content).toBe("元の内容");
+      expect(result.current.status).toBe("saved");
+      expect(result.current.error).toBeNull();
+
+      await runExternalCheck();
+      expect(result.current.content).toBe("別の端末で書かれた内容");
+    });
+
+    it("keeps the note and keeps saving when reading the changed file fails", async () => {
+      const { result } = await mountLoaded("元の内容", 111);
+      vi.mocked(sidecarStatus).mockResolvedValue({
+        notesModifiedAtMs: 222,
+        annotationsModifiedAtMs: null,
+      });
+      vi.mocked(loadNotes).mockRejectedValueOnce(new Error("読めません"));
+
+      await runExternalCheck();
+      expect(result.current.content).toBe("元の内容");
+      expect(result.current.error).toBeNull();
+
+      act(() => result.current.setContent("元の内容\n追記"));
+      await runDebouncedSave();
+      expect(saveNotes).toHaveBeenCalledWith(PATH, "元の内容\n追記", 111);
+    });
+
+    it("leaves a note whose first load failed as it is", async () => {
+      vi.mocked(loadNotes).mockRejectedValueOnce(new Error("読めません"));
+      const { result } = renderHook(() => useNotes(PATH));
+      await settle();
+      diskChangedTo("別の端末で書かれた内容", 222);
+
+      await runExternalCheck();
+
+      expect(result.current.loaded).toBe(false);
+      expect(result.current.content).toBe("");
+      expect(result.current.status).toBe("error");
+      expect(result.current.error).toBe("読めません");
+    });
+
+    it("stops checking once the document is closed", async () => {
+      const { unmount } = await mountLoaded("元の内容", 111);
+      diskChangedTo("別の端末で書かれた内容", 222);
+
+      unmount();
+      act(() => vi.advanceTimersByTime(EXTERNAL_CHANGE_POLL_MS * 2));
+      await settle();
+
+      expect(sidecarStatus).not.toHaveBeenCalled();
+    });
   });
 });
