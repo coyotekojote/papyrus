@@ -11,6 +11,12 @@ import { invoke } from "@tauri-apps/api/core";
 
 export const ANNOTATIONS_VERSION = 1;
 
+/**
+ * How often an open document checks whether another writer (an iCloud sync
+ * from another device, an edit in Obsidian) changed its sidecar files.
+ */
+export const EXTERNAL_CHANGE_POLL_MS = 5000;
+
 /** Normalized (0-1) page coordinates, zoom/device independent. */
 export interface NormalizedRect {
   x: number;

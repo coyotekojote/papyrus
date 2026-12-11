@@ -1,12 +1,15 @@
 import { act, renderHook, waitFor } from "@testing-library/react";
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
+  EXTERNAL_CHANGE_POLL_MS,
   SidecarConflictError,
   emptyAnnotations,
   loadAnnotations,
   saveAnnotations,
+  sidecarStatus,
   type Annotations,
   type Highlight,
+  type LoadedAnnotations,
 } from "../files/sidecar";
 import { makeClip } from "./clips";
 import { useAnnotations } from "./use-annotations";
@@ -17,6 +20,7 @@ vi.mock("../files/sidecar", async (importActual) => {
     ...actual,
     loadAnnotations: vi.fn(),
     saveAnnotations: vi.fn(),
+    sidecarStatus: vi.fn(),
   };
 });
 
@@ -40,6 +44,7 @@ function withHighlights(...highlights: Highlight[]): Annotations {
 beforeEach(() => {
   vi.mocked(loadAnnotations).mockReset();
   vi.mocked(saveAnnotations).mockReset();
+  vi.mocked(sidecarStatus).mockReset();
 });
 
 describe("useAnnotations", () => {
@@ -596,6 +601,200 @@ describe("useAnnotations", () => {
       await act(async () => saves[0].reject(new Error("ディスクが満杯")));
 
       expect(result.current.error).toBeNull();
+    });
+  });
+
+  describe("changes made elsewhere (#119)", () => {
+    beforeEach(() => {
+      vi.useFakeTimers();
+      vi.mocked(saveAnnotations).mockResolvedValue(900);
+    });
+
+    afterEach(() => {
+      vi.useRealTimers();
+    });
+
+    /** `waitFor` polls on timers, which these tests have faked. */
+    async function settle() {
+      await act(async () => {
+        for (let i = 0; i < 10; i += 1) await Promise.resolve();
+      });
+    }
+
+    async function openDocument(annotations: Annotations) {
+      vi.mocked(loadAnnotations).mockResolvedValue({
+        annotations,
+        modifiedAtMs: 111,
+      });
+      const hook = renderHook(() => useAnnotations(PATH));
+      await settle();
+      expect(hook.result.current.loaded).toBe(true);
+      return hook;
+    }
+
+    /** Another writer replaces annotations.json; the check and a read see it. */
+    function diskChangedTo(annotations: Annotations, modifiedAtMs: number) {
+      vi.mocked(sidecarStatus).mockResolvedValue({
+        notesModifiedAtMs: null,
+        annotationsModifiedAtMs: modifiedAtMs,
+      });
+      vi.mocked(loadAnnotations).mockResolvedValue({
+        annotations,
+        modifiedAtMs,
+      });
+    }
+
+    async function runExternalCheck() {
+      act(() => vi.advanceTimersByTime(EXTERNAL_CHANGE_POLL_MS));
+      await settle();
+    }
+
+    function shownIds(result: { current: { annotations: Annotations } }) {
+      return result.current.annotations.highlights.map((h) => h.id);
+    }
+
+    it("shows highlights another device added while the reader was only looking", async () => {
+      const { result } = await openDocument(withHighlights(highlight("disk")));
+      diskChangedTo(
+        withHighlights(highlight("disk"), highlight("remote")),
+        222,
+      );
+
+      act(() => vi.advanceTimersByTime(EXTERNAL_CHANGE_POLL_MS - 1));
+      await settle();
+      expect(shownIds(result)).toEqual(["disk"]);
+
+      act(() => vi.advanceTimersByTime(1));
+      await settle();
+      expect(shownIds(result)).toEqual(["disk", "remote"]);
+      expect(result.current.error).toBeNull();
+      expect(saveAnnotations).not.toHaveBeenCalled();
+    });
+
+    it("shows a highlight another device removed as gone", async () => {
+      const { result } = await openDocument(
+        withHighlights(highlight("kept"), highlight("removed")),
+      );
+      diskChangedTo(withHighlights(highlight("kept")), 222);
+
+      await runExternalCheck();
+
+      expect(shownIds(result)).toEqual(["kept"]);
+    });
+
+    it("leaves the highlights alone while the file's mtime has not moved", async () => {
+      const { result } = await openDocument(withHighlights(highlight("disk")));
+      vi.mocked(sidecarStatus).mockResolvedValue({
+        notesModifiedAtMs: null,
+        annotationsModifiedAtMs: 111,
+      });
+      vi.mocked(loadAnnotations).mockResolvedValue({
+        annotations: withHighlights(highlight("never-read")),
+        modifiedAtMs: 111,
+      });
+
+      await runExternalCheck();
+
+      expect(shownIds(result)).toEqual(["disk"]);
+    });
+
+    it("keeps a highlight added while the changed file was being read, on top of it", async () => {
+      const { result } = await openDocument(withHighlights(highlight("disk")));
+      vi.mocked(sidecarStatus).mockResolvedValue({
+        notesModifiedAtMs: null,
+        annotationsModifiedAtMs: 222,
+      });
+      let finishRead!: (value: LoadedAnnotations) => void;
+      vi.mocked(loadAnnotations).mockReturnValueOnce(
+        new Promise((resolve) => {
+          finishRead = resolve;
+        }),
+      );
+
+      await runExternalCheck();
+      act(() => result.current.addHighlight(highlight("local")));
+      expect(shownIds(result)).toEqual(["disk", "local"]);
+      await act(async () =>
+        finishRead({
+          annotations: withHighlights(highlight("disk"), highlight("remote")),
+          modifiedAtMs: 222,
+        }),
+      );
+      await settle();
+
+      expect(shownIds(result)).toEqual(["disk", "remote", "local"]);
+      expect(saveAnnotations).toHaveBeenCalledOnce();
+      const [, written, base] = vi.mocked(saveAnnotations).mock.calls[0];
+      expect(written.highlights.map((h) => h.id)).toEqual([
+        "disk",
+        "remote",
+        "local",
+      ]);
+      expect(base).toBe(222);
+    });
+
+    it("shows nothing when a check fails, and the next one still picks the change up", async () => {
+      const { result } = await openDocument(withHighlights(highlight("disk")));
+      vi.mocked(sidecarStatus).mockRejectedValueOnce(
+        new Error("確認できません"),
+      );
+      diskChangedTo(
+        withHighlights(highlight("disk"), highlight("remote")),
+        222,
+      );
+
+      await runExternalCheck();
+      expect(shownIds(result)).toEqual(["disk"]);
+      expect(result.current.error).toBeNull();
+
+      await runExternalCheck();
+      expect(shownIds(result)).toEqual(["disk", "remote"]);
+    });
+
+    it("keeps the highlights and keeps saving when reading the changed file fails", async () => {
+      const { result } = await openDocument(withHighlights(highlight("disk")));
+      vi.mocked(sidecarStatus).mockResolvedValue({
+        notesModifiedAtMs: null,
+        annotationsModifiedAtMs: 222,
+      });
+      vi.mocked(loadAnnotations).mockRejectedValueOnce(new Error("読めません"));
+
+      await runExternalCheck();
+      expect(shownIds(result)).toEqual(["disk"]);
+      expect(result.current.error).toBeNull();
+
+      act(() => result.current.addHighlight(highlight("local")));
+      await settle();
+      expect(saveAnnotations).toHaveBeenCalledOnce();
+      const [, written, base] = vi.mocked(saveAnnotations).mock.calls[0];
+      expect(written.highlights.map((h) => h.id)).toEqual(["disk", "local"]);
+      expect(base).toBe(111);
+    });
+
+    it("leaves a document whose first load failed as it is", async () => {
+      vi.mocked(loadAnnotations).mockRejectedValueOnce(
+        new Error("壊れています"),
+      );
+      const { result } = renderHook(() => useAnnotations(PATH));
+      await settle();
+      diskChangedTo(withHighlights(highlight("remote")), 222);
+
+      await runExternalCheck();
+
+      expect(result.current.loaded).toBe(false);
+      expect(shownIds(result)).toEqual([]);
+      expect(result.current.error).toBe("壊れています");
+    });
+
+    it("stops checking once the document is closed", async () => {
+      const { unmount } = await openDocument(withHighlights(highlight("disk")));
+      diskChangedTo(withHighlights(highlight("remote")), 222);
+
+      unmount();
+      act(() => vi.advanceTimersByTime(EXTERNAL_CHANGE_POLL_MS * 2));
+      await settle();
+
+      expect(sidecarStatus).not.toHaveBeenCalled();
     });
   });
 });
