@@ -194,4 +194,16 @@ describe("readPdfFile", () => {
     });
     expect(readFile).not.toHaveBeenCalled();
   });
+
+  it("throws PdfFileUnreadableError when plugin-fs refuses to look at the path (issue #118)", async () => {
+    // What plugin-fs rejects with for a path outside its scope, such as a
+    // file on an external drive after a relaunch.
+    exists.mockRejectedValue("forbidden path: /Volumes/USB/paper.pdf");
+
+    await expect(readPdfFile("/Volumes/USB/paper.pdf")).rejects.toMatchObject({
+      name: "PdfFileUnreadableError",
+      path: "/Volumes/USB/paper.pdf",
+    });
+    expect(readFile).not.toHaveBeenCalled();
+  });
 });

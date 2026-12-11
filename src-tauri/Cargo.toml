@@ -62,6 +62,10 @@ objc2-foundation = { version = "0.3", default-features = false, features = [
   "NSURL",
 ] }
 
+[dev-dependencies]
+# MockRuntime, so tests can drive the real commands over IPC (pdf_allowlist.rs).
+tauri = { version = "2", features = ["test"] }
+
 [profile.release]
 panic = "abort"
 codegen-units = 1
