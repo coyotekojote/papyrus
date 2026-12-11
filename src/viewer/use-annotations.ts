@@ -1,9 +1,11 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import {
+  EXTERNAL_CHANGE_POLL_MS,
   SidecarConflictError,
   emptyAnnotations,
   loadAnnotations,
   saveAnnotations,
+  sidecarStatus,
   type Annotations,
   type Clip,
   type Highlight,
@@ -38,7 +40,9 @@ export interface UseAnnotationsResult {
  * When a save conflicts (the file changed on disk, e.g. an iCloud sync from
  * another device), the hook reloads the file, re-applies every not-yet-saved
  * mutation on top of the fresh contents, and saves again — so neither the
- * other device's highlights nor the local ones are lost.
+ * other device's highlights nor the local ones are lost. The file is also
+ * checked every EXTERNAL_CHANGE_POLL_MS, so such a change shows up without a
+ * save to discover it (issue #119), rebased the same way.
  */
 /**
  * Everything the hook puts on screen, tagged with the document it describes.
@@ -129,6 +133,38 @@ export function useAnnotations(pdfPath: string): UseAnnotationsResult {
     [updateView],
   );
 
+  /**
+   * Reads the file again if another writer changed it, and replays what the
+   * reader added but has not saved on top. Runs on the save chain, so a read
+   * that started before one of our own saves landed can never roll it back.
+   */
+  const refresh = useCallback(
+    async (session: Session) => {
+      if (!session.loaded) return;
+      let fresh;
+      try {
+        const status = await sidecarStatus(session.path);
+        if (status.annotationsModifiedAtMs === session.persisted.modifiedAtMs) {
+          return;
+        }
+        fresh = await loadAnnotations(session.path);
+      } catch {
+        // A missed check changes nothing; the next one looks again. Rejecting
+        // would block every later save on this chain.
+        return;
+      }
+      session.persisted = fresh;
+      const rebased = applyPending(session, fresh.annotations);
+      if (!session.closed) {
+        updateView(session.path, (current) => ({
+          ...current,
+          annotations: rebased,
+        }));
+      }
+    },
+    [updateView],
+  );
+
   useEffect(() => {
     // Each document gets its own session, so saves are ordered only within
     // one document: the previous document's slow (or stalled) sidecar write
@@ -152,10 +188,15 @@ export function useAnnotations(pdfPath: string): UseAnnotationsResult {
         setError(session.path, cause);
       });
 
+    const poll = setInterval(() => {
+      session.flush = session.flush.then(() => refresh(session));
+    }, EXTERNAL_CHANGE_POLL_MS);
+
     return () => {
+      clearInterval(poll);
       session.closed = true;
     };
-  }, [pdfPath, setError, updateView]);
+  }, [pdfPath, refresh, setError, updateView]);
 
   const flush = useCallback(
     async (session: Session) => {

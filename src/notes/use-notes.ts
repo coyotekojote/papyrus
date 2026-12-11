@@ -1,8 +1,10 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import {
+  EXTERNAL_CHANGE_POLL_MS,
   SidecarConflictError,
   loadNotes,
   saveNotes,
+  sidecarStatus,
   type Clip,
   type Highlight,
 } from "../files/sidecar";
@@ -23,6 +25,10 @@ import { appendBlock } from "./markdown";
  * (see use-annotations); prose cannot, so when the note really did change
  * elsewhere — an iCloud sync from another device, an edit in Obsidian —
  * autosave stops and the reader picks which version survives.
+ *
+ * Such a change also shows up without a save to discover it (issue #119):
+ * the file is checked every EXTERNAL_CHANGE_POLL_MS and read again, but only
+ * while the editor holds nothing the reader has not saved.
  */
 
 /** How long typing has to pause before the note is written. */
@@ -263,6 +269,44 @@ export function useNotes(pdfPath: string): UseNotesResult {
     [isCurrent, setFailure, setStatus, updateView],
   );
 
+  /**
+   * Reads the note again if another writer changed it. Runs on the save chain,
+   * so `persisted` cannot move underneath it.
+   */
+  const refresh = useCallback(
+    async (session: Session) => {
+      let fresh;
+      try {
+        const status = await sidecarStatus(session.path);
+        if (status.notesModifiedAtMs === session.persisted.modifiedAtMs) return;
+        fresh = await loadNotes(session.path);
+      } catch {
+        // A missed check changes nothing; the next one looks again. Rejecting
+        // would block every later save on this chain.
+        return;
+      }
+      // Checked after the read, since the reader may have typed during it.
+      // Unsaved text is never replaced: if the file changed under it, the save
+      // that follows hits the conflict above and the reader chooses.
+      if (
+        !session.loaded ||
+        session.conflict ||
+        session.content !== session.persisted.content
+      ) {
+        return;
+      }
+      session.content = fresh.content;
+      session.persisted = fresh;
+      if (isCurrent(session)) {
+        updateView(session.path, (current) => ({
+          ...current,
+          content: fresh.content,
+        }));
+      }
+    },
+    [isCurrent, updateView],
+  );
+
   const scheduleSave = useCallback(
     (session: Session, delayMs: number) => {
       if (session.timer !== null) clearTimeout(session.timer);
@@ -297,7 +341,12 @@ export function useNotes(pdfPath: string): UseNotesResult {
         setFailure(session.path, message(cause));
       });
 
+    const poll = setInterval(() => {
+      session.flush = session.flush.then(() => refresh(session));
+    }, EXTERNAL_CHANGE_POLL_MS);
+
     return () => {
+      clearInterval(poll);
       // Closing the document (or the app) must not drop what was typed in the
       // last debounce window: write it now, on the same chain as any save
       // already in flight.
@@ -309,7 +358,7 @@ export function useNotes(pdfPath: string): UseNotesResult {
         session.flush = session.flush.then(() => save(session));
       }
     };
-  }, [isCurrent, pdfPath, save, setFailure, updateView]);
+  }, [isCurrent, pdfPath, refresh, save, setFailure, updateView]);
 
   useEffect(
     () => () => {
