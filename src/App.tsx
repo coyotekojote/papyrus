@@ -2,6 +2,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import {
   createBookmarkFor,
   PdfFileMissingError,
+  PdfFileUnreadableError,
   pickPdfFile,
   readPdfFileWithBookmark,
   registerPdfPath,
@@ -42,6 +43,9 @@ interface OpenDocument {
 function describeError(cause: unknown): string {
   if (cause instanceof PdfFileMissingError) {
     return `ファイルが見つかりません: ${cause.path}`;
+  }
+  if (cause instanceof PdfFileUnreadableError) {
+    return `ファイルを読み込めません。「PDFを開く」から選び直してください: ${cause.path}`;
   }
   if (cause instanceof Error) return cause.message;
   return String(cause);

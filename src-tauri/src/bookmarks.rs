@@ -174,7 +174,7 @@ fn resolve_bookmark_with(bookmark: &str, state: &AllowedPdfs) -> Result<Option<S
 fn register_resolved_bookmark(state: &AllowedPdfs, resolved: &str) {
     let decoded = pdf_allowlist::decode_maybe_file_url(resolved);
     // Every other path into AllowedPdfs (`register_pdf_path_with`, via
-    // `canonical_pdf_under_roots`) checks this before inserting, so skipping
+    // `canonical_allowed_pdf`) checks this before inserting, so skipping
     // it here would let a non-.pdf bookmark break the allow-list's
     // invariant that everything in it is a path sidecar.rs may treat as a
     // PDF.

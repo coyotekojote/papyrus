@@ -34,7 +34,8 @@ pub enum PdfAllowlistError {
     InvalidPdfPath { path: String },
     /// `fs::canonicalize` failed — most commonly the file does not exist.
     NotFound { path: String },
-    /// Canonicalized fine, but sits outside every allowed root.
+    /// Canonicalized fine, but sits outside every allowed root and is not a
+    /// file the reader picked this session.
     OutsideAllowedRoots { path: String },
 }
 
@@ -90,14 +91,17 @@ pub fn decode_maybe_file_url(input: &str) -> PathBuf {
 }
 
 /// Canonicalizes `path` and checks that it is a `.pdf` file sitting under one
-/// of `roots` once symlinks are resolved.
+/// of `roots` once symlinks are resolved, or one that `picked` says the
+/// reader chose this session (issue #118).
 ///
-/// Roots are injected rather than read from `app.path()` directly so this —
-/// the security-relevant part — can be unit tested without a running Tauri
-/// app; the command wrapper below builds them from `app.path()`.
-pub fn canonical_pdf_under_roots(
+/// Both are injected rather than read from a live app so this — the
+/// security-relevant part — can be unit tested without a running Tauri app;
+/// the command wrapper below builds them from `app.path()` and
+/// `app.fs_scope()`.
+pub fn canonical_allowed_pdf(
     path: &Path,
     roots: &[PathBuf],
+    picked: impl Fn(&Path) -> bool,
 ) -> Result<PathBuf, PdfAllowlistError> {
     sidecar::sidecar_dir(path).map_err(|_| PdfAllowlistError::InvalidPdfPath {
         path: path.display().to_string(),
@@ -110,7 +114,7 @@ pub fn canonical_pdf_under_roots(
             .map(|real_root| real_path.starts_with(&real_root))
             .unwrap_or(false)
     });
-    if under_a_root {
+    if under_a_root || picked(&real_path) {
         Ok(real_path)
     } else {
         Err(PdfAllowlistError::OutsideAllowedRoots {
@@ -119,16 +123,17 @@ pub fn canonical_pdf_under_roots(
     }
 }
 
-/// Testable core of `register_pdf_path`, with the roots and state passed in
-/// directly rather than pulled from a live `AppHandle` (see
-/// `canonical_pdf_under_roots`).
+/// Testable core of `register_pdf_path`, with the roots, `picked` and state
+/// passed in directly rather than pulled from a live `AppHandle` (see
+/// `canonical_allowed_pdf`).
 fn register_pdf_path_with(
     path: &str,
     roots: &[PathBuf],
+    picked: impl Fn(&Path) -> bool,
     state: &AllowedPdfs,
 ) -> Result<(), PdfAllowlistError> {
     let decoded = decode_maybe_file_url(path);
-    let canonical = canonical_pdf_under_roots(&decoded, roots)?;
+    let canonical = canonical_allowed_pdf(&decoded, roots, picked)?;
     state.insert(canonical);
     Ok(())
 }
@@ -148,18 +153,35 @@ fn allowed_roots<R: tauri::Runtime>(app: &tauri::AppHandle<R>) -> Vec<PathBuf> {
 /// Registers `path` as a PDF the sidecar commands may now touch. Called by
 /// the frontend right after a normal (non-bookmark) open succeeds — see
 /// `src/files/open.ts`'s `registerPdfPath` and `App.tsx`'s `openPath`.
+///
+/// "Picked" means in plugin-fs's runtime scope. tauri-plugin-dialog's `open`
+/// adds the chosen file there, and that is what lets the frontend read a file
+/// off the roots at all. plugin-fs also adds files and folders dropped onto
+/// the window. The scope lives in memory, so after a relaunch such a file is
+/// neither readable nor registrable until the reader picks it again.
 #[tauri::command]
 pub fn register_pdf_path<R: tauri::Runtime>(
     app: tauri::AppHandle<R>,
     path: String,
     state: tauri::State<'_, AllowedPdfs>,
 ) -> Result<(), PdfAllowlistError> {
-    register_pdf_path_with(&path, &allowed_roots(&app), &state)
+    use tauri_plugin_fs::FsExt as _;
+    let scope = app.fs_scope();
+    register_pdf_path_with(
+        &path,
+        &allowed_roots(&app),
+        |real_path| scope.is_allowed(real_path),
+        &state,
+    )
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn not_picked(_: &Path) -> bool {
+        false
+    }
 
     #[cfg(unix)]
     #[test]
@@ -169,7 +191,7 @@ mod tests {
         fs::write(&pdf, b"%PDF-1.4").unwrap();
 
         assert_eq!(
-            canonical_pdf_under_roots(&pdf, &[root.path().to_path_buf()]).unwrap(),
+            canonical_allowed_pdf(&pdf, &[root.path().to_path_buf()], not_picked).unwrap(),
             fs::canonicalize(&pdf).unwrap(),
         );
     }
@@ -181,7 +203,7 @@ mod tests {
         fs::write(&txt, b"hi").unwrap();
 
         assert_eq!(
-            canonical_pdf_under_roots(&txt, &[root.path().to_path_buf()]),
+            canonical_allowed_pdf(&txt, &[root.path().to_path_buf()], not_picked),
             Err(PdfAllowlistError::InvalidPdfPath {
                 path: txt.display().to_string(),
             }),
@@ -196,7 +218,7 @@ mod tests {
         fs::write(&pdf, b"%PDF-1.4").unwrap();
 
         assert!(matches!(
-            canonical_pdf_under_roots(&pdf, &[root.path().to_path_buf()]),
+            canonical_allowed_pdf(&pdf, &[root.path().to_path_buf()], not_picked),
             Err(PdfAllowlistError::OutsideAllowedRoots { .. })
         ));
     }
@@ -207,7 +229,7 @@ mod tests {
         let missing = root.path().join("ghost.pdf");
 
         assert!(matches!(
-            canonical_pdf_under_roots(&missing, &[root.path().to_path_buf()]),
+            canonical_allowed_pdf(&missing, &[root.path().to_path_buf()], not_picked),
             Err(PdfAllowlistError::NotFound { .. })
         ));
     }
@@ -223,7 +245,7 @@ mod tests {
         std::os::unix::fs::symlink(&real, &link).unwrap();
 
         assert!(matches!(
-            canonical_pdf_under_roots(&link, &[root.path().to_path_buf()]),
+            canonical_allowed_pdf(&link, &[root.path().to_path_buf()], not_picked),
             Err(PdfAllowlistError::OutsideAllowedRoots { .. })
         ));
     }
@@ -238,7 +260,7 @@ mod tests {
         std::os::unix::fs::symlink(&real, &link).unwrap();
 
         assert_eq!(
-            canonical_pdf_under_roots(&link, &[root.path().to_path_buf()]).unwrap(),
+            canonical_allowed_pdf(&link, &[root.path().to_path_buf()], not_picked).unwrap(),
             fs::canonicalize(&real).unwrap(),
         );
     }
@@ -267,8 +289,13 @@ mod tests {
         std::os::unix::fs::symlink(&real, &link).unwrap();
         let state = AllowedPdfs::new();
 
-        register_pdf_path_with(link.to_str().unwrap(), &[root.path().to_path_buf()], &state)
-            .unwrap();
+        register_pdf_path_with(
+            link.to_str().unwrap(),
+            &[root.path().to_path_buf()],
+            not_picked,
+            &state,
+        )
+        .unwrap();
 
         assert!(state.contains(&fs::canonicalize(&real).unwrap()));
     }
@@ -282,7 +309,12 @@ mod tests {
         let state = AllowedPdfs::new();
 
         assert!(matches!(
-            register_pdf_path_with(pdf.to_str().unwrap(), &[root.path().to_path_buf()], &state),
+            register_pdf_path_with(
+                pdf.to_str().unwrap(),
+                &[root.path().to_path_buf()],
+                not_picked,
+                &state
+            ),
             Err(PdfAllowlistError::OutsideAllowedRoots { .. })
         ));
         assert!(!state.contains(&fs::canonicalize(&pdf).unwrap()));
