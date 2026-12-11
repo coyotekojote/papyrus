@@ -675,6 +675,31 @@ describe("App start screen", () => {
     expect(storedRecentFiles()).toEqual([]);
   });
 
+  it("keeps a file it cannot read in the recent list and asks to pick it again (issue #118)", async () => {
+    const user = userEvent.setup();
+    const entry = {
+      path: "/Volumes/USB/paper.pdf",
+      name: "paper.pdf",
+      openedAt: 1,
+      lastPage: 12,
+    };
+    seedRecentFiles([entry]);
+    // After a relaunch the picker's permission for a file off the home
+    // roots is gone, and plugin-fs rejects instead of answering.
+    exists.mockRejectedValue("forbidden path: /Volumes/USB/paper.pdf");
+
+    await renderApp();
+    await user.click(screen.getByRole("button", { name: "paper.pdf を開く" }));
+
+    await waitFor(() => {
+      expect(screen.getByRole("alert")).toHaveTextContent(
+        "ファイルを読み込めません。「PDFを開く」から選び直してください: /Volumes/USB/paper.pdf",
+      );
+    });
+    expect(readFile).not.toHaveBeenCalled();
+    expect(storedRecentFiles()).toEqual([entry]);
+  });
+
   it("opens the settings from the start screen and closes them again", async () => {
     const user = userEvent.setup();
 

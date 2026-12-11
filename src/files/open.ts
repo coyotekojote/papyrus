@@ -14,6 +14,22 @@ export class PdfFileMissingError extends Error {
   }
 }
 
+/**
+ * plugin-fs refused to look at `path`, so whether the file is there is
+ * unknown. For a file outside the home, documents and downloads folders this
+ * is the normal state after a relaunch: the open dialog's permission for it
+ * lasts only for the session it was picked in (issue #118).
+ */
+export class PdfFileUnreadableError extends Error {
+  constructor(
+    readonly path: string,
+    options?: ErrorOptions,
+  ) {
+    super(`Cannot read file: ${path}`, options);
+    this.name = "PdfFileUnreadableError";
+  }
+}
+
 /** Shows the OS file picker. Returns null when the user cancels. */
 export async function pickPdfFile(): Promise<string | null> {
   const selected = await openDialog({
@@ -72,8 +88,8 @@ export async function registerPdfPath(path: string): Promise<void> {
 export async function pdfFileExists(path: string): Promise<boolean> {
   try {
     return await exists(path);
-  } catch {
-    return false;
+  } catch (cause) {
+    throw new PdfFileUnreadableError(path, { cause });
   }
 }
 
