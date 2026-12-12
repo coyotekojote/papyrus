@@ -2634,6 +2634,101 @@ describe("PdfViewer", () => {
 
         expect(screen.getByText(`1 / ${PAGE_COUNT}`)).toBeInTheDocument();
       });
+
+      it("marks the panel as resizing only while the edge is held", async () => {
+        await openNotes();
+        const { panel, handle } = notesPanelAt(1000);
+        expect(panel).not.toHaveClass("sidebar--resizing");
+
+        fireEvent.pointerDown(handle, { pointerId: 1, clientX: 648 });
+        expect(panel).toHaveClass("sidebar--resizing");
+
+        fireEvent.pointerUp(handle, { pointerId: 1, clientX: 600 });
+        expect(panel).not.toHaveClass("sidebar--resizing");
+      });
+
+      it("follows the latest pointer position on the next frame, before anything is saved", async () => {
+        const { onNotesPanelWidthChange } = await openNotes();
+        const { handle, width } = notesPanelAt(1000);
+
+        fireEvent.pointerDown(handle, { pointerId: 1, clientX: 648 });
+        fireEvent.pointerMove(handle, { pointerId: 1, clientX: 620 });
+        fireEvent.pointerMove(handle, { pointerId: 1, clientX: 580 });
+        await act(async () => {
+          await new Promise((resolve) => requestAnimationFrame(resolve));
+        });
+
+        expect(width()).toBe("420px");
+        expect(onNotesPanelWidthChange).not.toHaveBeenCalled();
+      });
+
+      describe("窓の幅による上限", () => {
+        afterEach(() => {
+          vi.unstubAllGlobals();
+        });
+
+        /** Makes the compact layout (issue #11) apply, or not. */
+        function stubCompact(matches: boolean) {
+          vi.stubGlobal("matchMedia", () => ({
+            matches,
+            addEventListener() {},
+            removeEventListener() {},
+          }));
+        }
+
+        it("stops a drag at 60% of the window when the panel shares the row", async () => {
+          vi.stubGlobal("innerWidth", 1000);
+          const { onNotesPanelWidthChange } = await openNotes();
+          const { handle, width } = notesPanelAt(1000);
+
+          fireEvent.pointerDown(handle, { pointerId: 1, clientX: 648 });
+          fireEvent.pointerUp(handle, { pointerId: 1, clientX: 0 });
+
+          expect(width()).toBe("600px");
+          expect(onNotesPanelWidthChange).toHaveBeenCalledWith(600);
+        });
+
+        it("reports on the handle the width the window lets the panel show, not the stored one", async () => {
+          vi.stubGlobal("innerWidth", 1000);
+          await openNotes("", { notesPanelWidth: 700 });
+          const { handle, width } = notesPanelAt(1000);
+
+          // The stylesheet caps a width saved on a wider window by itself.
+          expect(width()).toBe("700px");
+          expect(handle).toHaveAttribute("aria-valuenow", "600");
+          expect(handle).toHaveAttribute("aria-valuemin", "240");
+          expect(handle).toHaveAttribute("aria-valuemax", "600");
+        });
+
+        it("lets the panel take 90% of a compact window, where it covers the pages", async () => {
+          vi.stubGlobal("innerWidth", 600);
+          stubCompact(true);
+          const { onNotesPanelWidthChange } = await openNotes();
+          const { handle, width } = notesPanelAt(600);
+
+          expect(handle).toHaveAttribute("aria-valuemax", "540");
+
+          fireEvent.pointerDown(handle, { pointerId: 1, clientX: 248 });
+          fireEvent.pointerUp(handle, { pointerId: 1, clientX: 0 });
+
+          expect(width()).toBe("540px");
+          expect(onNotesPanelWidthChange).toHaveBeenCalledWith(540);
+        });
+
+        it("keeps an arrow key at the cap from saving a width that did not change", async () => {
+          vi.stubGlobal("innerWidth", 1000);
+          const { user, onNotesPanelWidthChange } = await openNotes("", {
+            notesPanelWidth: 600,
+          });
+          const { handle, width } = notesPanelAt(1000);
+
+          act(() => handle.focus());
+          await user.keyboard("{ArrowLeft}");
+
+          expect(width()).toBe("600px");
+          expect(onNotesPanelWidthChange).not.toHaveBeenCalled();
+        });
+      });
     });
 
     describe("章立て自動挿入・カーソル追従 (issue #46)", () => {
