@@ -9,6 +9,7 @@
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 use std::time::UNIX_EPOCH;
 
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
@@ -214,6 +215,28 @@ fn ensure_unchanged(path: &Path, base_modified_at_ms: Option<i64>) -> Result<()>
     })
 }
 
+/// Held from the mtime check to the mtime read back, so that two saves in
+/// this process cannot both pass the check against the same mtime, whatever
+/// threads the commands run on.
+static SAVE_LOCK: Mutex<()> = Mutex::new(());
+
+/// Writes `bytes` over `path` unless the file changed since the caller saw it
+/// at `base_modified_at_ms`, and returns the mtime it now has.
+fn replace_if_unchanged(
+    path: &Path,
+    bytes: &[u8],
+    base_modified_at_ms: Option<i64>,
+) -> Result<i64> {
+    let _guard = SAVE_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    ensure_unchanged(path, base_modified_at_ms)?;
+    atomic_write(path, bytes)?;
+    modified_at_ms(path)?.ok_or_else(|| SidecarError::Io {
+        message: format!("{} vanished right after writing", path.display()),
+    })
+}
+
 // --- atomic write ---
 
 /// Writes via a same-directory tmp file + atomic replace so a crash or a
@@ -329,15 +352,11 @@ pub fn save_annotations_to(
         });
     }
     let path = annotations_path(pdf_path)?;
-    ensure_unchanged(&path, base_modified_at_ms)?;
     let mut json = serde_json::to_vec_pretty(annotations).map_err(|err| SidecarError::Parse {
         message: err.to_string(),
     })?;
     json.push(b'\n');
-    atomic_write(&path, &json)?;
-    modified_at_ms(&path)?.ok_or_else(|| SidecarError::Io {
-        message: format!("{} vanished right after writing", path.display()),
-    })
+    replace_if_unchanged(&path, &json, base_modified_at_ms)
 }
 
 pub fn load_notes_from(pdf_path: &Path) -> Result<LoadedNotes> {
@@ -366,12 +385,11 @@ pub fn save_notes_to(
     content: &str,
     base_modified_at_ms: Option<i64>,
 ) -> Result<i64> {
-    let path = notes_path(pdf_path)?;
-    ensure_unchanged(&path, base_modified_at_ms)?;
-    atomic_write(&path, content.as_bytes())?;
-    modified_at_ms(&path)?.ok_or_else(|| SidecarError::Io {
-        message: format!("{} vanished right after writing", path.display()),
-    })
+    replace_if_unchanged(
+        &notes_path(pdf_path)?,
+        content.as_bytes(),
+        base_modified_at_ms,
+    )
 }
 
 // --- clips (issue #8) ---
@@ -743,6 +761,83 @@ mod tests {
             save_notes_to(&pdf, "clobber", Some(mtime)),
             Err(SidecarError::Conflict { .. })
         ));
+    }
+
+    /// Starts `writers` saves at once, all from the same base, and returns
+    /// which of them succeeded. Every other one must have been refused with
+    /// `Conflict`.
+    fn race_saves(writers: usize, save: impl Fn(usize) -> Result<i64> + Sync) -> Vec<(usize, i64)> {
+        let barrier = std::sync::Barrier::new(writers);
+        let results: Vec<(usize, Result<i64>)> = std::thread::scope(|scope| {
+            let handles: Vec<_> = (0..writers)
+                .map(|n| {
+                    let (barrier, save) = (&barrier, &save);
+                    scope.spawn(move || {
+                        barrier.wait();
+                        (n, save(n))
+                    })
+                })
+                .collect();
+            handles.into_iter().map(|h| h.join().unwrap()).collect()
+        });
+        let mut winners = Vec::new();
+        for (n, result) in results {
+            match result {
+                Ok(mtime) => winners.push((n, mtime)),
+                Err(SidecarError::Conflict { .. }) => {}
+                Err(err) => panic!("writer {n} failed with {err:?}"),
+            }
+        }
+        winners
+    }
+
+    /// Back-dates `path` so that any write after it moves the mtime, whatever
+    /// the clock resolution, and returns the mtime a caller would hold.
+    fn backdate(path: &Path) -> Option<i64> {
+        fs::OpenOptions::new()
+            .write(true)
+            .open(path)
+            .unwrap()
+            .set_modified(UNIX_EPOCH + std::time::Duration::from_secs(1_000_000))
+            .unwrap();
+        modified_at_ms(path).unwrap()
+    }
+
+    #[test]
+    fn concurrent_note_saves_from_one_base_let_exactly_one_through() {
+        let dir = tempfile::tempdir().unwrap();
+        let pdf = dir.path().join("paper.pdf");
+        save_notes_to(&pdf, "v0", None).unwrap();
+        let base = backdate(&notes_path(&pdf).unwrap());
+
+        let winners = race_saves(8, |n| save_notes_to(&pdf, &format!("writer {n}"), base));
+
+        assert_eq!(winners.len(), 1, "winners: {winners:?}");
+        let (winner, mtime) = winners[0];
+        let loaded = load_notes_from(&pdf).unwrap();
+        assert_eq!(loaded.content, format!("writer {winner}"));
+        assert_eq!(loaded.modified_at_ms, Some(mtime));
+    }
+
+    #[test]
+    fn concurrent_annotation_saves_from_one_base_let_exactly_one_through() {
+        let dir = tempfile::tempdir().unwrap();
+        let pdf = dir.path().join("paper.pdf");
+        save_annotations_to(&pdf, &Annotations::default(), None).unwrap();
+        let base = backdate(&annotations_path(&pdf).unwrap());
+        let tagged = |n: usize| {
+            let mut annotations = sample_annotations();
+            annotations.highlights[0].id = format!("writer {n}");
+            annotations
+        };
+
+        let winners = race_saves(8, |n| save_annotations_to(&pdf, &tagged(n), base));
+
+        assert_eq!(winners.len(), 1, "winners: {winners:?}");
+        let (winner, mtime) = winners[0];
+        let loaded = load_annotations_from(&pdf).unwrap();
+        assert_eq!(loaded.annotations, tagged(winner));
+        assert_eq!(loaded.modified_at_ms, Some(mtime));
     }
 
     #[test]
