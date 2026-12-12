@@ -514,6 +514,11 @@ fn ensure_allowed(state: &AllowedPdfs, pdf_path: &str) -> Result<PathBuf> {
 }
 
 // --- Tauri commands ---
+//
+// The saves are `(async)`, so they run on Tauri's thread pool. Each ends in two
+// F_FULLFSYNC calls, 45 ms on an internal SSD, and a plain command holds the
+// main thread, and with it the window, until they return (issue #120). The
+// loads and `sidecar_status` stay plain: they take under a millisecond.
 
 #[tauri::command]
 pub fn load_annotations(
@@ -523,7 +528,7 @@ pub fn load_annotations(
     load_annotations_from(&ensure_allowed(&state, &pdf_path)?)
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn save_annotations(
     pdf_path: String,
     annotations: Annotations,
@@ -539,7 +544,7 @@ pub fn load_notes(pdf_path: String, state: tauri::State<'_, AllowedPdfs>) -> Res
     load_notes_from(&ensure_allowed(&state, &pdf_path)?)
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn save_notes(
     pdf_path: String,
     content: String,
@@ -552,7 +557,7 @@ pub fn save_notes(
 
 /// The PNG arrives base64-encoded: Tauri's IPC carries command arguments as
 /// JSON, where a byte array would become one number per pixel byte.
-#[tauri::command]
+#[tauri::command(async)]
 pub fn save_clip(
     pdf_path: String,
     png_base64: String,

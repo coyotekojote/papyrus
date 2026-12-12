@@ -368,7 +368,10 @@ pub fn load_settings(app: tauri::AppHandle) -> Result<Settings> {
 /// Returns the settings as they were stored, which is what the UI should show:
 /// a value the backend normalized away would otherwise linger on screen until
 /// the next launch.
-#[tauri::command]
+///
+/// `(async)` because the write ends in an F_FULLFSYNC, which would hold the
+/// main thread for 20 ms or more (issue #120).
+#[tauri::command(async)]
 pub fn save_settings(app: tauri::AppHandle, settings: Settings) -> Result<Settings> {
     save_settings_to(&settings_path(&app)?, &settings)
 }
