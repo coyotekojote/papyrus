@@ -177,13 +177,18 @@ pub fn api_key_in(store: &dyn KeyStore, provider: TranslationProvider) -> Result
 }
 
 // --- Tauri commands ---
+//
+// Saving and deleting are `(async)`: either can stop on a keychain prompt and
+// wait for the reader's answer, and on the main thread the window would freeze
+// until then (issue #120). `api_key_status` stays plain, since it never
+// prompts (see `contains`).
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn save_api_key(provider: String, key: String) -> Result<()> {
     save_api_key_in(&OsKeychain, &provider, &key)
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn delete_api_key(provider: String) -> Result<()> {
     delete_api_key_in(&OsKeychain, &provider)
 }
