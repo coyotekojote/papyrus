@@ -430,6 +430,166 @@ describe("PdfViewer", () => {
     expect(screen.getByRole("button", { name: "右綴じ" })).toBeInTheDocument();
   });
 
+  describe("設定の既定値への追従 (issue #9 / #11)", () => {
+    afterEach(() => {
+      vi.unstubAllGlobals();
+    });
+
+    /**
+     * A screen that starts compact (issue #11) or not, and a way to cross the
+     * breakpoint later: a window resize, or an iPad rotating.
+     */
+    function stubScreen(compact: boolean) {
+      let matches = compact;
+      const listeners = new Set<() => void>();
+      vi.stubGlobal("matchMedia", () => ({
+        get matches() {
+          return matches;
+        },
+        addEventListener: (_type: string, listener: () => void) => {
+          listeners.add(listener);
+        },
+        removeEventListener: (_type: string, listener: () => void) => {
+          listeners.delete(listener);
+        },
+      }));
+      return (next: boolean) => {
+        matches = next;
+        act(() => {
+          for (const listener of listeners) listener();
+        });
+      };
+    }
+
+    it("reverses a spread's pages and the arrow keys when the binding setting changes", async () => {
+      const { changeSettings, user } = renderViewer(PAGE_COUNT, [], {
+        binding: "left",
+        viewMode: "spread",
+      });
+      const [leftFirst, leftSecond] = firstRenderedPair();
+      expect(leftFirst).toBeLessThan(leftSecond);
+
+      changeSettings({ binding: "right", viewMode: "spread" });
+
+      const [rightFirst, rightSecond] = firstRenderedPair();
+      expect(rightFirst).toBeGreaterThan(rightSecond);
+      await user.keyboard("{ArrowLeft}");
+      expect(screen.getByText(`2–3 / ${PAGE_COUNT}`)).toBeInTheDocument();
+    });
+
+    it("keeps a toolbar view mode through re-renders, and hands it back once the setting changes", async () => {
+      const { changeSettings, user } = renderViewer(PAGE_COUNT, [], {
+        viewMode: "single",
+      });
+
+      await user.click(screen.getByRole("button", { name: "単ページ" }));
+      changeSettings({ viewMode: "single" });
+      expect(
+        screen.getByRole("button", { name: "見開き" }),
+      ).toBeInTheDocument();
+
+      // The setting moves to what the reader already chose, then back: from
+      // then on it is the setting, not the reader's toggle, that is shown.
+      changeSettings({ viewMode: "spread" });
+      expect(
+        screen.getByRole("button", { name: "見開き" }),
+      ).toBeInTheDocument();
+      changeSettings({ viewMode: "single" });
+      expect(
+        screen.getByRole("button", { name: "単ページ" }),
+      ).toBeInTheDocument();
+    });
+
+    it("leaves the reader's choice for one of the two alone when only the other setting changes", async () => {
+      const { changeSettings, user } = renderViewer(PAGE_COUNT, [], {
+        binding: "left",
+        viewMode: "single",
+      });
+
+      await user.click(screen.getByRole("button", { name: "単ページ" }));
+      changeSettings({ binding: "right", viewMode: "single" });
+      expect(
+        screen.getByRole("button", { name: "右綴じ" }),
+      ).toBeInTheDocument();
+      expect(
+        screen.getByRole("button", { name: "見開き" }),
+      ).toBeInTheDocument();
+
+      await user.click(screen.getByRole("button", { name: "右綴じ" }));
+      await user.click(screen.getByRole("button", { name: "見開き" }));
+      changeSettings({ binding: "right", viewMode: "spread" });
+      expect(
+        screen.getByRole("button", { name: "左綴じ" }),
+      ).toBeInTheDocument();
+      expect(
+        screen.getByRole("button", { name: "見開き" }),
+      ).toBeInTheDocument();
+    });
+
+    it("opens a spread setting as single pages on a compact screen, and spreads them once there is room", () => {
+      const setCompact = stubScreen(true);
+      renderViewer(PAGE_COUNT, [], { binding: "right", viewMode: "spread" });
+
+      expect(
+        screen.getByRole("button", { name: "単ページ" }),
+      ).toBeInTheDocument();
+      expect(
+        screen.getByRole("button", { name: "右綴じ" }),
+      ).toBeInTheDocument();
+
+      setCompact(false);
+      expect(
+        screen.getByRole("button", { name: "見開き" }),
+      ).toBeInTheDocument();
+      const [first, second] = firstRenderedPair();
+      expect(first).toBeGreaterThan(second);
+
+      setCompact(true);
+      expect(
+        screen.getByRole("button", { name: "単ページ" }),
+      ).toBeInTheDocument();
+    });
+
+    it("opens the next document with the settings as they are now, not the reader's toggles on the last one", async () => {
+      const user = userEvent.setup();
+      const docs = { a: fakeDoc(), b: fakeDoc() };
+      const viewer = (name: "a" | "b", defaults: ViewerDefaults) => (
+        <PdfViewer
+          key={name}
+          doc={docs[name]}
+          pageSizes={pageSizes()}
+          filePath={`/papers/${name}.pdf`}
+          fileName={`${name}.pdf`}
+          defaultBinding={defaults.binding}
+          defaultViewMode={defaults.viewMode}
+          onClose={() => {}}
+        />
+      );
+      const { rerender } = render(
+        viewer("a", { binding: "left", viewMode: "single" }),
+      );
+      rerender(viewer("a", { binding: "right", viewMode: "spread" }));
+      await user.click(screen.getByRole("button", { name: "右綴じ" }));
+      await user.click(screen.getByRole("button", { name: "見開き" }));
+      expect(
+        screen.getByRole("button", { name: "左綴じ" }),
+      ).toBeInTheDocument();
+      expect(
+        screen.getByRole("button", { name: "単ページ" }),
+      ).toBeInTheDocument();
+
+      rerender(viewer("b", { binding: "right", viewMode: "spread" }));
+
+      expect(screen.getByTitle("b.pdf")).toBeInTheDocument();
+      expect(
+        screen.getByRole("button", { name: "右綴じ" }),
+      ).toBeInTheDocument();
+      expect(
+        screen.getByRole("button", { name: "見開き" }),
+      ).toBeInTheDocument();
+    });
+  });
+
   it("opens the settings from the toolbar", async () => {
     const { onOpenSettings, user } = renderViewer();
 
