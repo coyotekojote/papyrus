@@ -1,14 +1,20 @@
 import { useCallback, useEffect, useRef } from "react";
 import {
   EXTERNAL_CHANGE_POLL_MS,
-  SidecarConflictError,
   loadNotes,
   saveNotes,
-  sidecarStatus,
   type Clip,
   type Highlight,
 } from "../files/sidecar";
-import { useSessionView } from "../files/sidecar-session";
+import {
+  errorMessage,
+  newSidecarSession,
+  readIfChanged,
+  saveSidecar,
+  useSessionView,
+  type SidecarFile,
+  type SidecarSession,
+} from "../files/sidecar-session";
 import {
   formatTranslationNote,
   type TranslationNote,
@@ -35,12 +41,15 @@ import { appendBlock } from "./markdown";
 /** How long typing has to pause before the note is written. */
 export const SAVE_DEBOUNCE_MS = 800;
 
-/**
- * How many conflicts in a row a save may hit before giving up. Counted
- * consecutively: a save that succeeds resets it, so a long editing session
- * that keeps racing an external writer is never cut off by a running total.
- */
-const MAX_CONSECUTIVE_CONFLICTS = 3;
+const NOTES_FILE: SidecarFile<string> = {
+  load: async (pdfPath) => {
+    const { content, modifiedAtMs } = await loadNotes(pdfPath);
+    return { value: content, modifiedAtMs };
+  },
+  save: saveNotes,
+  modifiedAtMs: (status) => status.notesModifiedAtMs,
+  giveUpMessage: "メモを保存できませんでした（ファイルが変更され続けています）",
+};
 
 export type NotesStatus =
   "loading" | "saved" | "unsaved" | "saving" | "conflict" | "error";
@@ -75,23 +84,11 @@ export interface UseNotesResult {
   takeDisk(): void;
 }
 
-/**
- * The save state of one document's note. It outlives the document on screen
- * so that closing it, or switching to another, still writes what the reader
- * typed. Only its screen updates stop.
- */
-interface Session {
-  readonly path: string;
-  loaded: boolean;
-  /** Set once the reader leaves the document: saves go on, the UI is left alone. */
-  closed: boolean;
+interface Session extends SidecarSession<string> {
   /** Latest editor content, ahead of `persisted` while a save is pending. */
   content: string;
-  persisted: { content: string; modifiedAtMs: number | null };
   /** Set while the reader has to choose a version; blocks every save. */
   conflict: boolean;
-  /** Serializes saves so two writes never interleave. */
-  flush: Promise<void>;
   timer: ReturnType<typeof setTimeout> | null;
 }
 
@@ -122,19 +119,11 @@ function newView(path: string): NotesView {
 
 function newSession(path: string): Session {
   return {
-    path,
-    loaded: false,
-    closed: false,
+    ...newSidecarSession(path, ""),
     content: "",
-    persisted: { content: "", modifiedAtMs: null },
     conflict: false,
-    flush: Promise.resolve(),
     timer: null,
   };
-}
-
-function message(cause: unknown): string {
-  return cause instanceof Error ? cause.message : String(cause);
 }
 
 export function useNotes(pdfPath: string): UseNotesResult {
@@ -169,72 +158,34 @@ export function useNotes(pdfPath: string): UseNotesResult {
   }, [pdfPath]);
 
   const save = useCallback(
-    async (session: Session) => {
-      let conflicts = 0;
-      while (session.loaded && !session.conflict) {
-        const next = session.content;
-        if (next === session.persisted.content) {
-          setStatus(session, "saved");
-          return;
-        }
-        setStatus(session, "saving");
-        try {
-          const modifiedAtMs = await saveNotes(
-            session.path,
-            next,
-            session.persisted.modifiedAtMs,
-          );
-          session.persisted = { content: next, modifiedAtMs };
-          conflicts = 0;
-          continue;
-        } catch (cause) {
-          if (!(cause instanceof SidecarConflictError)) {
-            setFailure(session, message(cause));
-            return;
+    (session: Session) =>
+      saveSidecar(session, NOTES_FILE, {
+        next: () => {
+          if (!session.loaded || session.conflict) return null;
+          if (session.content === session.persisted.value) {
+            setStatus(session, "saved");
+            return null;
           }
-          conflicts += 1;
-          if (conflicts >= MAX_CONSECUTIVE_CONFLICTS) {
-            setFailure(
-              session,
-              "メモを保存できませんでした（ファイルが変更され続けています）",
-            );
-            return;
-          }
-          let fresh;
-          try {
-            fresh = await loadNotes(session.path);
-          } catch (reloadCause) {
-            // A failed reload must not reject: this promise is the flush
-            // chain, and a rejection there would block every later save.
-            setFailure(session, message(reloadCause));
-            return;
-          }
-          if (fresh.content === session.persisted.content) {
-            // Same text, newer mtime — iCloud touched the file rather than
-            // changing it. Adopt the mtime and write again.
-            session.persisted = {
-              content: fresh.content,
-              modifiedAtMs: fresh.modifiedAtMs,
-            };
-            continue;
-          }
+          setStatus(session, "saving");
+          return { value: session.content };
+        },
+        conflicted: (disk, before) => {
+          // Same text, newer mtime — iCloud touched the file rather than
+          // changing it. Write again on the new mtime.
+          if (disk === before) return true;
           // The note really did change elsewhere. Neither version gets thrown
           // away without the reader saying so.
           session.conflict = true;
-          session.persisted = {
-            content: fresh.content,
-            modifiedAtMs: fresh.modifiedAtMs,
-          };
           show(session, (current) => ({
             ...current,
-            conflict: fresh.content,
+            conflict: disk,
             status: "conflict",
             error: null,
           }));
-          return;
-        }
-      }
-    },
+          return false;
+        },
+        failed: (reason) => setFailure(session, reason),
+      }),
     [setFailure, setStatus, show],
   );
 
@@ -244,29 +195,21 @@ export function useNotes(pdfPath: string): UseNotesResult {
    */
   const refresh = useCallback(
     async (session: Session) => {
-      let fresh;
-      try {
-        const status = await sidecarStatus(session.path);
-        if (status.notesModifiedAtMs === session.persisted.modifiedAtMs) return;
-        fresh = await loadNotes(session.path);
-      } catch {
-        // A missed check changes nothing; the next one looks again. Rejecting
-        // would block every later save on this chain.
-        return;
-      }
+      const disk = await readIfChanged(session, NOTES_FILE);
       // Checked after the read, since the reader may have typed during it.
       // Unsaved text is never replaced: if the file changed under it, the save
       // that follows hits the conflict above and the reader chooses.
       if (
+        disk === null ||
         !session.loaded ||
         session.conflict ||
-        session.content !== session.persisted.content
+        session.content !== session.persisted.value
       ) {
         return;
       }
-      session.content = fresh.content;
-      session.persisted = fresh;
-      show(session, (current) => ({ ...current, content: fresh.content }));
+      session.content = disk.value;
+      session.persisted = disk;
+      show(session, (current) => ({ ...current, content: disk.value }));
     },
     [show],
   );
@@ -286,19 +229,19 @@ export function useNotes(pdfPath: string): UseNotesResult {
     const session = newSession(pdfPath);
     sessionRef.current = session;
 
-    void loadNotes(pdfPath)
-      .then((loadedNotes) => {
+    void NOTES_FILE.load(pdfPath)
+      .then((loaded) => {
         session.loaded = true;
-        session.content = loadedNotes.content;
-        session.persisted = loadedNotes;
+        session.content = loaded.value;
+        session.persisted = loaded;
         show(session, (current) => ({
           ...current,
-          content: loadedNotes.content,
+          content: loaded.value,
           loaded: true,
           status: "saved",
         }));
       })
-      .catch((cause: unknown) => setFailure(session, message(cause)));
+      .catch((cause: unknown) => setFailure(session, errorMessage(cause)));
 
     const poll = setInterval(() => {
       session.flush = session.flush.then(() => refresh(session));
@@ -399,7 +342,7 @@ export function useNotes(pdfPath: string): UseNotesResult {
       const session = currentSession();
       if (!session?.conflict) return;
       session.conflict = false;
-      session.content = session.persisted.content;
+      session.content = session.persisted.value;
       show(session, (current) => ({
         ...current,
         content: session.content,
