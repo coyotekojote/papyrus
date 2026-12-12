@@ -49,6 +49,7 @@ import {
   normalizeSelectionRects,
 } from "./highlights";
 import { useAnnotations } from "./use-annotations";
+import { useBindingAndViewMode } from "./use-binding-and-view-mode";
 import { useClipping } from "./use-clipping";
 import { useNotesWidth } from "./use-notes-width";
 import {
@@ -63,7 +64,7 @@ import {
 import { PageRenderCache } from "./page-cache";
 import { closestPage } from "./page-element";
 import { RenderQueue } from "./render-queue";
-import { defaultViewModeForScreen, useIsCompactScreen } from "./responsive";
+import { useIsCompactScreen } from "./responsive";
 import {
   buildSpreads,
   clampSpreadIndex,
@@ -267,16 +268,10 @@ export function PdfViewer({
   onClose,
   onOpenSettings,
 }: PdfViewerProps) {
-  // Compact screens (issue #11) never start on a two-page spread: read before
-  // the view-mode state below, which needs it for its own initial value.
   const isCompact = useIsCompactScreen();
+  const { viewMode, binding, toggleViewMode, toggleBinding } =
+    useBindingAndViewMode({ defaultBinding, defaultViewMode, isCompact });
 
-  // Where the document starts; the toolbar then overrides both for this
-  // document only. Changing the setting takes them back over (see below).
-  const [viewMode, setViewMode] = useState<ViewMode>(() =>
-    defaultViewModeForScreen(defaultViewMode, isCompact),
-  );
-  const [binding, setBinding] = useState<Binding>(defaultBinding);
   // Defaults to `fit` (issue #68): a manual 100% would clip a spread against
   // the notes panel or a narrowed window, since neither used to affect zoom.
   const [zoomState, setZoomState] = useState<ZoomState>({ mode: "fit" });
@@ -306,30 +301,6 @@ export function PdfViewer({
     null,
   );
 
-  // Changing the setting is a deliberate act on the app, so it lands on the
-  // document being read as well — waiting for the next one to open would look
-  // like the setting did nothing. Only a change moves these: the toolbar's own
-  // toggles stand until the reader touches the setting again. The previously
-  // applied value is kept in state and compared while rendering (React's
-  // "adjusting state when a prop changes" pattern) rather than from an effect,
-  // which would show the document in the old mode for a frame first.
-  const [appliedBinding, setAppliedBinding] = useState(defaultBinding);
-  if (appliedBinding !== defaultBinding) {
-    setAppliedBinding(defaultBinding);
-    setBinding(defaultBinding);
-  }
-  // Also re-applies when the screen crosses the compact breakpoint (a window
-  // resize, an iPad rotating): a spread that no longer fits is dropped back
-  // to single, and single goes back to the setting once there is room again.
-  const defaultViewModeHere = defaultViewModeForScreen(
-    defaultViewMode,
-    isCompact,
-  );
-  const [appliedViewMode, setAppliedViewMode] = useState(defaultViewModeHere);
-  if (appliedViewMode !== defaultViewModeHere) {
-    setAppliedViewMode(defaultViewModeHere);
-    setViewMode(defaultViewModeHere);
-  }
   const {
     notesPanelRef,
     notesWidth,
@@ -1524,9 +1495,7 @@ export function PdfViewer({
             type="button"
             className="toolbar__button"
             aria-pressed={viewMode === "spread"}
-            onClick={() =>
-              setViewMode((mode) => (mode === "single" ? "spread" : "single"))
-            }
+            onClick={toggleViewMode}
           >
             {viewMode === "spread" ? "見開き" : "単ページ"}
           </button>
@@ -1534,9 +1503,7 @@ export function PdfViewer({
             type="button"
             className="toolbar__button"
             aria-pressed={binding === "right"}
-            onClick={() =>
-              setBinding((current) => (current === "left" ? "right" : "left"))
-            }
+            onClick={toggleBinding}
           >
             {binding === "right" ? "右綴じ" : "左綴じ"}
           </button>
