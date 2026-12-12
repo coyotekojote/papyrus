@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef } from "react";
 import {
   EXTERNAL_CHANGE_POLL_MS,
   SidecarConflictError,
@@ -10,6 +10,7 @@ import {
   type Clip,
   type Highlight,
 } from "../files/sidecar";
+import { useSessionView } from "../files/sidecar-session";
 import { addClip } from "./clips";
 import { addHighlight, removeHighlight } from "./highlights";
 
@@ -100,37 +101,17 @@ function applyPending(session: Session, base: Annotations): Annotations {
 }
 
 export function useAnnotations(pdfPath: string): UseAnnotationsResult {
-  const [view, setView] = useState<AnnotationsView>(() => newView(pdfPath));
+  const [view, show] = useSessionView(pdfPath, newView);
   const sessionRef = useRef<Session>(newSession(pdfPath));
-
-  // Switching documents clears what the previous one put on screen. Done while
-  // rendering (React's "adjusting state when a prop changes" pattern) rather
-  // than from the load effect below, which only runs once the browser has
-  // already been handed a frame showing the old document's annotations.
-  if (view.path !== pdfPath) setView(newView(pdfPath));
-
-  /**
-   * Applies a change to the annotations of `path`, and only while those are
-   * still the ones on screen. The check reads the state React is actually
-   * holding rather than anything captured when the work started: `pdfPath` can
-   * move on several renders before an effect — or its cleanup — gets to run,
-   * so a closure over it, or a ref written from an effect, can still be
-   * pointing at a document the reader has left.
-   */
-  const updateView = useCallback(
-    (path: string, update: (current: AnnotationsView) => AnnotationsView) =>
-      setView((current) => (current.path === path ? update(current) : current)),
-    [],
-  );
 
   /** Reports a load or save failure against the document it happened to. */
   const setError = useCallback(
-    (path: string, cause: unknown) =>
-      updateView(path, (current) => ({
+    (session: Session, cause: unknown) =>
+      show(session, (current) => ({
         ...current,
         error: cause instanceof Error ? cause.message : String(cause),
       })),
-    [updateView],
+    [show],
   );
 
   /**
@@ -155,14 +136,9 @@ export function useAnnotations(pdfPath: string): UseAnnotationsResult {
       }
       session.persisted = fresh;
       const rebased = applyPending(session, fresh.annotations);
-      if (!session.closed) {
-        updateView(session.path, (current) => ({
-          ...current,
-          annotations: rebased,
-        }));
-      }
+      show(session, (current) => ({ ...current, annotations: rebased }));
     },
-    [updateView],
+    [show],
   );
 
   useEffect(() => {
@@ -177,16 +153,13 @@ export function useAnnotations(pdfPath: string): UseAnnotationsResult {
         if (session.closed) return;
         session.persisted = result;
         session.loaded = true;
-        updateView(session.path, (current) => ({
+        show(session, (current) => ({
           ...current,
           annotations: result.annotations,
           loaded: true,
         }));
       })
-      .catch((cause: unknown) => {
-        if (session.closed) return;
-        setError(session.path, cause);
-      });
+      .catch((cause: unknown) => setError(session, cause));
 
     const poll = setInterval(() => {
       session.flush = session.flush.then(() => refresh(session));
@@ -196,7 +169,7 @@ export function useAnnotations(pdfPath: string): UseAnnotationsResult {
       clearInterval(poll);
       session.closed = true;
     };
-  }, [pdfPath, refresh, setError, updateView]);
+  }, [pdfPath, refresh, setError, show]);
 
   const flush = useCallback(
     async (session: Session) => {
@@ -219,12 +192,10 @@ export function useAnnotations(pdfPath: string): UseAnnotationsResult {
           if (cause instanceof SidecarConflictError) {
             conflicts += 1;
             if (conflicts >= MAX_SAVE_ATTEMPTS) {
-              if (!session.closed) {
-                setError(
-                  session.path,
-                  "注釈を保存できませんでした（ファイルが変更され続けています）",
-                );
-              }
+              setError(
+                session,
+                "注釈を保存できませんでした（ファイルが変更され続けています）",
+              );
               return;
             }
             // Another writer got there first: rebase the pending mutations
@@ -239,24 +210,22 @@ export function useAnnotations(pdfPath: string): UseAnnotationsResult {
               // a save lands — an updater React runs later would rebase onto a
               // queue that no longer holds the mutations being rebased.
               const rebased = applyPending(session, fresh.annotations);
-              if (!session.closed) {
-                updateView(session.path, (current) => ({
-                  ...current,
-                  annotations: rebased,
-                }));
-              }
+              show(session, (current) => ({
+                ...current,
+                annotations: rebased,
+              }));
               continue;
             } catch (reloadCause) {
-              if (!session.closed) setError(session.path, reloadCause);
+              setError(session, reloadCause);
               return;
             }
           }
-          if (!session.closed) setError(session.path, cause);
+          setError(session, cause);
           return;
         }
       }
     },
-    [setError, updateView],
+    [setError, show],
   );
 
   const mutate = useCallback(
@@ -270,14 +239,14 @@ export function useAnnotations(pdfPath: string): UseAnnotationsResult {
         return;
       }
       session.pending.push(fn);
-      updateView(session.path, (current) => ({
+      show(session, (current) => ({
         ...current,
         annotations: fn(current.annotations),
         error: null,
       }));
       session.flush = session.flush.then(() => flush(session));
     },
-    [flush, pdfPath, updateView],
+    [flush, pdfPath, show],
   );
 
   return {

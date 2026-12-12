@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef } from "react";
 import {
   EXTERNAL_CHANGE_POLL_MS,
   SidecarConflictError,
@@ -8,6 +8,7 @@ import {
   type Clip,
   type Highlight,
 } from "../files/sidecar";
+import { useSessionView } from "../files/sidecar-session";
 import {
   formatTranslationNote,
   type TranslationNote,
@@ -137,46 +138,24 @@ function message(cause: unknown): string {
 }
 
 export function useNotes(pdfPath: string): UseNotesResult {
-  const [view, setView] = useState<NotesView>(() => newView(pdfPath));
-
+  const [view, show] = useSessionView(pdfPath, newView);
   const sessionRef = useRef<Session>(newSession(pdfPath));
 
-  // Switching documents clears everything the previous one put on screen.
-  // Done while rendering (React's "adjusting state when a prop changes"
-  // pattern) rather than from the load effect below: an effect runs after the
-  // browser has already been handed a frame, so the previous document's note
-  // would show for that frame under the new document's name.
-  if (view.path !== pdfPath) setView(newView(pdfPath));
-
-  /**
-   * Applies a change to the note of `path`, and only while that is still the
-   * note on screen. The check reads the state React is actually holding rather
-   * than anything captured when the work started: `pdfPath` can move on
-   * several renders before an effect — or its cleanup — gets to run, so a
-   * closure over it, or a ref written from an effect, can still be pointing at
-   * a document the reader has left.
-   */
-  const updateView = useCallback(
-    (path: string, update: (current: NotesView) => NotesView) =>
-      setView((current) => (current.path === path ? update(current) : current)),
-    [],
-  );
-
   const setStatus = useCallback(
-    (path: string, status: NotesStatus) =>
-      updateView(path, (current) => ({ ...current, status })),
-    [updateView],
+    (session: Session, status: NotesStatus) =>
+      show(session, (current) => ({ ...current, status })),
+    [show],
   );
 
   /** Reports a load or save failure against the note it happened to. */
   const setFailure = useCallback(
-    (path: string, reason: string) =>
-      updateView(path, (current) => ({
+    (session: Session, reason: string) =>
+      show(session, (current) => ({
         ...current,
         error: reason,
         status: "error",
       })),
-    [updateView],
+    [show],
   );
 
   /**
@@ -195,10 +174,10 @@ export function useNotes(pdfPath: string): UseNotesResult {
       while (session.loaded && !session.conflict) {
         const next = session.content;
         if (next === session.persisted.content) {
-          if (!session.closed) setStatus(session.path, "saved");
+          setStatus(session, "saved");
           return;
         }
-        if (!session.closed) setStatus(session.path, "saving");
+        setStatus(session, "saving");
         try {
           const modifiedAtMs = await saveNotes(
             session.path,
@@ -210,17 +189,15 @@ export function useNotes(pdfPath: string): UseNotesResult {
           continue;
         } catch (cause) {
           if (!(cause instanceof SidecarConflictError)) {
-            if (!session.closed) setFailure(session.path, message(cause));
+            setFailure(session, message(cause));
             return;
           }
           conflicts += 1;
           if (conflicts >= MAX_CONSECUTIVE_CONFLICTS) {
-            if (!session.closed) {
-              setFailure(
-                session.path,
-                "メモを保存できませんでした（ファイルが変更され続けています）",
-              );
-            }
+            setFailure(
+              session,
+              "メモを保存できませんでした（ファイルが変更され続けています）",
+            );
             return;
           }
           let fresh;
@@ -229,9 +206,7 @@ export function useNotes(pdfPath: string): UseNotesResult {
           } catch (reloadCause) {
             // A failed reload must not reject: this promise is the flush
             // chain, and a rejection there would block every later save.
-            if (!session.closed) {
-              setFailure(session.path, message(reloadCause));
-            }
+            setFailure(session, message(reloadCause));
             return;
           }
           if (fresh.content === session.persisted.content) {
@@ -250,19 +225,17 @@ export function useNotes(pdfPath: string): UseNotesResult {
             content: fresh.content,
             modifiedAtMs: fresh.modifiedAtMs,
           };
-          if (!session.closed) {
-            updateView(session.path, (current) => ({
-              ...current,
-              conflict: fresh.content,
-              status: "conflict",
-              error: null,
-            }));
-          }
+          show(session, (current) => ({
+            ...current,
+            conflict: fresh.content,
+            status: "conflict",
+            error: null,
+          }));
           return;
         }
       }
     },
-    [setFailure, setStatus, updateView],
+    [setFailure, setStatus, show],
   );
 
   /**
@@ -293,14 +266,9 @@ export function useNotes(pdfPath: string): UseNotesResult {
       }
       session.content = fresh.content;
       session.persisted = fresh;
-      if (!session.closed) {
-        updateView(session.path, (current) => ({
-          ...current,
-          content: fresh.content,
-        }));
-      }
+      show(session, (current) => ({ ...current, content: fresh.content }));
     },
-    [updateView],
+    [show],
   );
 
   const scheduleSave = useCallback(
@@ -323,18 +291,14 @@ export function useNotes(pdfPath: string): UseNotesResult {
         session.loaded = true;
         session.content = loadedNotes.content;
         session.persisted = loadedNotes;
-        if (session.closed) return;
-        updateView(session.path, (current) => ({
+        show(session, (current) => ({
           ...current,
           content: loadedNotes.content,
           loaded: true,
           status: "saved",
         }));
       })
-      .catch((cause: unknown) => {
-        if (session.closed) return;
-        setFailure(session.path, message(cause));
-      });
+      .catch((cause: unknown) => setFailure(session, message(cause)));
 
     const poll = setInterval(() => {
       session.flush = session.flush.then(() => refresh(session));
@@ -354,7 +318,7 @@ export function useNotes(pdfPath: string): UseNotesResult {
         session.flush = session.flush.then(() => save(session));
       }
     };
-  }, [pdfPath, refresh, save, setFailure, updateView]);
+  }, [pdfPath, refresh, save, setFailure, show]);
 
   const edit = useCallback(
     (next: (current: string) => string) => {
@@ -364,7 +328,7 @@ export function useNotes(pdfPath: string): UseNotesResult {
       // a winner. Both are refused.
       if (!session?.loaded || session.conflict) return;
       session.content = next(session.content);
-      updateView(session.path, (current) => ({
+      show(session, (current) => ({
         ...current,
         content: session.content,
         status: "unsaved",
@@ -372,7 +336,7 @@ export function useNotes(pdfPath: string): UseNotesResult {
       }));
       scheduleSave(session, SAVE_DEBOUNCE_MS);
     },
-    [currentSession, scheduleSave, updateView],
+    [currentSession, scheduleSave, show],
   );
 
   return {
@@ -393,13 +357,13 @@ export function useNotes(pdfPath: string): UseNotesResult {
         if (!session?.loaded || session.conflict) return;
         if (session.content.trim() !== "") return;
         session.content = text;
-        updateView(session.path, (current) => ({ ...current, content: text }));
+        show(session, (current) => ({ ...current, content: text }));
         // Deliberately no `setStatus`/`scheduleSave`: the file on disk is
         // still empty, and writing it now — just because a default was shown —
         // would create notes.md for a PDF the reader never actually annotated.
         // Autosave only starts once a real edit calls `edit()`.
       },
-      [currentSession, updateView],
+      [currentSession, show],
     ),
     insertQuote: useCallback(
       (highlight: Highlight) =>
@@ -424,24 +388,24 @@ export function useNotes(pdfPath: string): UseNotesResult {
       // `persisted` already carries the file's current mtime, so the retry
       // passes the freshness check and the editor's text wins.
       session.conflict = false;
-      updateView(session.path, (current) => ({
+      show(session, (current) => ({
         ...current,
         conflict: null,
         status: "unsaved",
       }));
       scheduleSave(session, 0);
-    }, [currentSession, scheduleSave, updateView]),
+    }, [currentSession, scheduleSave, show]),
     takeDisk: useCallback(() => {
       const session = currentSession();
       if (!session?.conflict) return;
       session.conflict = false;
       session.content = session.persisted.content;
-      updateView(session.path, (current) => ({
+      show(session, (current) => ({
         ...current,
         content: session.content,
         conflict: null,
         status: "saved",
       }));
-    }, [currentSession, updateView]),
+    }, [currentSession, show]),
   };
 }
