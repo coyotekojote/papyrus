@@ -797,4 +797,104 @@ describe("useAnnotations", () => {
       expect(sidecarStatus).not.toHaveBeenCalled();
     });
   });
+
+  describe("counting conflicts (#124)", () => {
+    function conflict() {
+      return new SidecarConflictError("annotations.json");
+    }
+
+    /** Each write so far: its highlight ids and its base mtime. */
+    function writes() {
+      return vi
+        .mocked(saveAnnotations)
+        .mock.calls.map(([, annotations, base]) => ({
+          highlights: annotations.highlights.map((h) => h.id),
+          base,
+        }));
+    }
+
+    it("gives up after three conflicts in a row, without reading the file a third time", async () => {
+      vi.mocked(loadAnnotations)
+        .mockResolvedValueOnce({
+          annotations: emptyAnnotations(),
+          modifiedAtMs: 111,
+        })
+        .mockResolvedValueOnce({
+          annotations: emptyAnnotations(),
+          modifiedAtMs: 201,
+        })
+        .mockResolvedValueOnce({
+          annotations: emptyAnnotations(),
+          modifiedAtMs: 202,
+        });
+      vi.mocked(saveAnnotations).mockRejectedValue(conflict());
+
+      const { result } = renderHook(() => useAnnotations(PATH));
+      await waitFor(() => expect(result.current.loaded).toBe(true));
+      act(() => result.current.addHighlight(highlight("doomed")));
+
+      await waitFor(() =>
+        expect(result.current.error).toBe(
+          "注釈を保存できませんでした（ファイルが変更され続けています）",
+        ),
+      );
+      expect(writes()).toEqual([
+        { highlights: ["doomed"], base: 111 },
+        { highlights: ["doomed"], base: 201 },
+        { highlights: ["doomed"], base: 202 },
+      ]);
+      // The load on open, then one re-read for each of the first two conflicts.
+      expect(loadAnnotations).toHaveBeenCalledTimes(3);
+      expect(result.current.annotations.highlights.map((h) => h.id)).toEqual([
+        "doomed",
+      ]);
+    });
+
+    it("counts conflicts again from zero once a save lands", async () => {
+      vi.mocked(loadAnnotations)
+        .mockResolvedValueOnce({
+          annotations: emptyAnnotations(),
+          modifiedAtMs: 111,
+        })
+        .mockResolvedValueOnce({
+          annotations: emptyAnnotations(),
+          modifiedAtMs: 201,
+        })
+        .mockResolvedValueOnce({
+          annotations: withHighlights(highlight("a")),
+          modifiedAtMs: 301,
+        })
+        .mockResolvedValueOnce({
+          annotations: withHighlights(highlight("a")),
+          modifiedAtMs: 302,
+        });
+      let landSecond!: (modifiedAtMs: number) => void;
+      vi.mocked(saveAnnotations)
+        .mockRejectedValueOnce(conflict())
+        .mockReturnValueOnce(
+          new Promise<number>((resolve) => (landSecond = resolve)),
+        )
+        .mockRejectedValueOnce(conflict())
+        .mockRejectedValueOnce(conflict())
+        .mockResolvedValueOnce(400);
+
+      const { result } = renderHook(() => useAnnotations(PATH));
+      await waitFor(() => expect(result.current.loaded).toBe(true));
+      act(() => result.current.addHighlight(highlight("a")));
+      await waitFor(() => expect(saveAnnotations).toHaveBeenCalledTimes(2));
+      // Added while the second write is in flight; the same flush picks it up.
+      act(() => result.current.addHighlight(highlight("b")));
+      await act(async () => landSecond(300));
+
+      await waitFor(() => expect(saveAnnotations).toHaveBeenCalledTimes(5));
+      expect(writes()).toEqual([
+        { highlights: ["a"], base: 111 },
+        { highlights: ["a"], base: 201 },
+        { highlights: ["a", "b"], base: 300 },
+        { highlights: ["a", "b"], base: 301 },
+        { highlights: ["a", "b"], base: 302 },
+      ]);
+      expect(result.current.error).toBeNull();
+    });
+  });
 });

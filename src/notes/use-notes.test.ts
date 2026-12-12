@@ -636,4 +636,232 @@ describe("useNotes", () => {
       expect(sidecarStatus).not.toHaveBeenCalled();
     });
   });
+
+  describe("saving across conflicts and closing (#124)", () => {
+    const OTHER = "/papers/other.pdf";
+
+    /** Lets every queued save, re-read and retry run to completion. */
+    async function drain() {
+      for (let i = 0; i < 10; i += 1) await settle();
+    }
+
+    /** A save that stays in flight until the test settles it. */
+    function heldSave() {
+      let resolve!: (modifiedAtMs: number) => void;
+      let reject!: (cause: unknown) => void;
+      vi.mocked(saveNotes).mockReturnValueOnce(
+        new Promise<number>((res, rej) => {
+          resolve = res;
+          reject = rej;
+        }),
+      );
+      return { resolve, reject };
+    }
+
+    function conflict() {
+      return new SidecarConflictError("notes.md");
+    }
+
+    it("gives up after three conflicts in a row, without reading the file a third time", async () => {
+      const { result } = await mountLoaded("元の内容", 111);
+      vi.mocked(loadNotes).mockClear();
+      vi.mocked(saveNotes).mockRejectedValue(conflict());
+      // iCloud keeps touching the file without changing what it says.
+      vi.mocked(loadNotes)
+        .mockResolvedValueOnce({ content: "元の内容", modifiedAtMs: 201 })
+        .mockResolvedValueOnce({ content: "元の内容", modifiedAtMs: 202 });
+
+      act(() => result.current.setContent("こちらの内容"));
+      act(() => vi.advanceTimersByTime(SAVE_DEBOUNCE_MS));
+      await drain();
+
+      expect(vi.mocked(saveNotes).mock.calls).toEqual([
+        [PATH, "こちらの内容", 111],
+        [PATH, "こちらの内容", 201],
+        [PATH, "こちらの内容", 202],
+      ]);
+      expect(loadNotes).toHaveBeenCalledTimes(2);
+      expect(result.current.status).toBe("error");
+      expect(result.current.error).toBe(
+        "メモを保存できませんでした（ファイルが変更され続けています）",
+      );
+      expect(result.current.conflict).toBeNull();
+      expect(result.current.content).toBe("こちらの内容");
+    });
+
+    it("counts conflicts again from zero once a save lands", async () => {
+      const { result } = await mountLoaded("元の内容", 111);
+      vi.mocked(saveNotes).mockRejectedValueOnce(conflict());
+      const second = heldSave();
+      vi.mocked(saveNotes)
+        .mockRejectedValueOnce(conflict())
+        .mockRejectedValueOnce(conflict())
+        .mockResolvedValueOnce(400);
+      vi.mocked(loadNotes)
+        .mockResolvedValueOnce({ content: "元の内容", modifiedAtMs: 201 })
+        .mockResolvedValueOnce({ content: "一", modifiedAtMs: 301 })
+        .mockResolvedValueOnce({ content: "一", modifiedAtMs: 302 });
+
+      act(() => result.current.setContent("一"));
+      act(() => vi.advanceTimersByTime(SAVE_DEBOUNCE_MS));
+      await drain();
+      expect(saveNotes).toHaveBeenCalledTimes(2);
+      // Typed while the second write is in flight; the same save picks it up.
+      act(() => result.current.setContent("一二"));
+      await act(async () => second.resolve(300));
+      await drain();
+
+      expect(vi.mocked(saveNotes).mock.calls).toEqual([
+        [PATH, "一", 111],
+        [PATH, "一", 201],
+        [PATH, "一二", 300],
+        [PATH, "一二", 301],
+        [PATH, "一二", 302],
+      ]);
+      expect(result.current.error).toBeNull();
+      act(() => vi.advanceTimersByTime(SAVE_DEBOUNCE_MS));
+      await drain();
+      expect(saveNotes).toHaveBeenCalledTimes(5);
+      expect(result.current.status).toBe("saved");
+    });
+
+    it("reports a failed re-read after a conflict, and still saves the next edit", async () => {
+      const { result } = await mountLoaded("元の内容", 111);
+      vi.mocked(saveNotes)
+        .mockRejectedValueOnce(conflict())
+        .mockResolvedValue(333);
+      vi.mocked(loadNotes).mockRejectedValueOnce(new Error("読めません"));
+
+      act(() => result.current.setContent("一"));
+      act(() => vi.advanceTimersByTime(SAVE_DEBOUNCE_MS));
+      await drain();
+      expect(result.current.status).toBe("error");
+      expect(result.current.error).toBe("読めません");
+      expect(saveNotes).toHaveBeenCalledTimes(1);
+
+      act(() => result.current.setContent("一二"));
+      act(() => vi.advanceTimersByTime(SAVE_DEBOUNCE_MS));
+      await drain();
+
+      // Nothing new was learned about the file, so the base is still the load's.
+      expect(saveNotes).toHaveBeenLastCalledWith(PATH, "一二", 111);
+      expect(result.current.status).toBe("saved");
+      expect(result.current.error).toBeNull();
+    });
+
+    it("writes nothing from a save queued behind the one that finds a conflict", async () => {
+      const { result } = await mountLoaded("元の内容", 111);
+      const first = heldSave();
+      vi.mocked(loadNotes).mockResolvedValue({
+        content: "別の端末で書かれた内容",
+        modifiedAtMs: 222,
+      });
+
+      act(() => result.current.setContent("一"));
+      act(() => vi.advanceTimersByTime(SAVE_DEBOUNCE_MS));
+      await drain();
+      // Typed while the first write is in flight; its save queues behind it.
+      act(() => result.current.setContent("一二"));
+      act(() => vi.advanceTimersByTime(SAVE_DEBOUNCE_MS));
+      await act(async () => first.reject(conflict()));
+      await drain();
+
+      expect(result.current.status).toBe("conflict");
+      expect(result.current.conflict).toBe("別の端末で書かれた内容");
+      expect(result.current.content).toBe("一二");
+      expect(saveNotes).toHaveBeenCalledTimes(1);
+    });
+
+    it("writes text typed during an in-flight save after the document closes", async () => {
+      const { result, unmount } = await mountLoaded("", 111);
+      const first = heldSave();
+
+      act(() => result.current.setContent("一"));
+      act(() => vi.advanceTimersByTime(SAVE_DEBOUNCE_MS));
+      await drain();
+      act(() => result.current.setContent("一二"));
+      unmount();
+      await act(async () => first.resolve(222));
+      await drain();
+
+      expect(vi.mocked(saveNotes).mock.calls).toEqual([
+        [PATH, "一", 111],
+        [PATH, "一二", 222],
+      ]);
+    });
+
+    it("writes nothing more when the document closes while the reader is choosing a version", async () => {
+      const { result, unmount } = await mountLoaded("元の内容", 111);
+      vi.mocked(saveNotes).mockRejectedValue(conflict());
+      vi.mocked(loadNotes).mockResolvedValue({
+        content: "別の端末で書かれた内容",
+        modifiedAtMs: 222,
+      });
+      act(() => result.current.setContent("こちらの内容"));
+      act(() => vi.advanceTimersByTime(SAVE_DEBOUNCE_MS));
+      await drain();
+      expect(result.current.status).toBe("conflict");
+
+      unmount();
+      await drain();
+
+      expect(saveNotes).toHaveBeenCalledTimes(1);
+    });
+
+    it("writes the previous document's unsaved typing to that document when the path changes", async () => {
+      vi.mocked(loadNotes).mockResolvedValue({
+        content: "",
+        modifiedAtMs: 111,
+      });
+      const { result, rerender } = renderHook(({ path }) => useNotes(path), {
+        initialProps: { path: PATH },
+      });
+      await settle();
+
+      act(() => result.current.setContent("一冊目のメモ"));
+      vi.mocked(loadNotes).mockResolvedValue({
+        content: "二冊目",
+        modifiedAtMs: 999,
+      });
+      rerender({ path: OTHER });
+      await drain();
+
+      expect(vi.mocked(saveNotes).mock.calls).toEqual([
+        [PATH, "一冊目のメモ", 111],
+      ]);
+      expect(result.current.content).toBe("二冊目");
+      expect(result.current.status).toBe("saved");
+    });
+
+    it("does not show a left document's save failure when it is reopened", async () => {
+      vi.mocked(loadNotes).mockResolvedValue({
+        content: "",
+        modifiedAtMs: 111,
+      });
+      const { result, rerender } = renderHook(({ path }) => useNotes(path), {
+        initialProps: { path: PATH },
+      });
+      await settle();
+      const first = heldSave();
+
+      act(() => result.current.setContent("一"));
+      act(() => vi.advanceTimersByTime(SAVE_DEBOUNCE_MS));
+      await drain();
+      rerender({ path: OTHER });
+      await drain();
+      rerender({ path: PATH });
+      await drain();
+      expect(result.current.loaded).toBe(true);
+      await act(async () => first.reject(new Error("書けません")));
+      await drain();
+
+      expect(result.current.error).toBeNull();
+      expect(result.current.status).toBe("saved");
+      // The left document still writes what it was holding, just off screen.
+      expect(vi.mocked(saveNotes).mock.calls).toEqual([
+        [PATH, "一", 111],
+        [PATH, "一", 111],
+      ]);
+    });
+  });
 });
